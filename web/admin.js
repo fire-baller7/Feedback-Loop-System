@@ -156,10 +156,19 @@ function workflowSelect(name, label, options) {
   return workflowField(name, label, select);
 }
 
-function workflowText(name, label) {
+function workflowText(name, label, { limit = 500, value = "" } = {}) {
   const input = document.createElement("textarea");
-  input.maxLength = 500;
+  input.maxLength = limit;
+  input.defaultValue = value;
   return workflowField(name, label, input);
+}
+
+function postWorkflow(query, payload) {
+  return request(`workflow?${query}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 function workflowForm(query, label, payload, fields = []) {
@@ -171,11 +180,7 @@ function workflowForm(query, label, payload, fields = []) {
     event.preventDefault();
     button.disabled = true;
     try {
-      await request(`workflow?${query}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...payload, ...Object.fromEntries(new FormData(form)) }),
-      });
+      await postWorkflow(query, { ...payload, ...Object.fromEntries(new FormData(form)) });
       if (query === reportQuery() && button.isConnected) await loadReport();
     } catch (error) {
       if (!button.isConnected || query !== reportQuery()) return;
@@ -267,6 +272,95 @@ function renderAction(entry, action, reportId, data, query) {
       workflowText("note", "Verification note"),
     ]));
   }
+  if (last.state === "verified") renderStudentUpdate(entry, action, reportId, data, query);
+}
+
+function copyStudentUpdate(query, payload, preview) {
+  const button = element("button", "Copy student update");
+  button.type = "button";
+  const feedback = element("p", "");
+  feedback.setAttribute("role", "status");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    feedback.textContent = "";
+    try {
+      const { text } = await postWorkflow(query, { ...payload, operation: "copy_update" });
+      if (!button.isConnected || query !== reportQuery()) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        feedback.textContent = "Student update copied.";
+      } catch {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        preview.focus();
+        range.selectNodeContents(preview);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        feedback.textContent = "Press Ctrl+C to copy the selected update.";
+      }
+    } catch (error) {
+      if (!button.isConnected || query !== reportQuery()) return;
+      if (error.status === 401) showLogin("Your session has ended. Sign in again.");
+      else feedback.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+  const controls = element("div", "");
+  controls.append(button, feedback);
+  return controls;
+}
+
+function studentUpdateEditor(section, query, payload, update) {
+  const label = update ? "Edit student update" : "Create student update";
+  const toggle = element("button", label);
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", "false");
+  const date = document.createElement("input");
+  date.type = "date";
+  date.defaultValue = update?.next_update_date ?? "";
+  const form = workflowForm(query, update ? "Save changes for review" : "Save draft", {
+    ...payload, operation: update ? "edit_update" : "draft_update",
+  }, [
+    workflowText("what_students_raised", "What students raised", { limit: 280, value: update?.what_students_raised }),
+    workflowText("what_school_did", "What the school did", { limit: 280, value: update?.what_school_did }),
+    workflowField("next_update_date", "When we’ll share another update", date),
+  ]);
+  form.prepend(element("p", "Use facts cleared for sharing with students. Leave out raw comments, names, hidden figures and safeguarding details."));
+  form.id = `student-update-${payload.action_id}`;
+  toggle.setAttribute("aria-controls", form.id);
+  form.hidden = true;
+  toggle.addEventListener("click", () => {
+    form.hidden = !form.hidden;
+    toggle.textContent = form.hidden ? label : "Cancel edit";
+    toggle.setAttribute("aria-expanded", String(!form.hidden));
+    if (form.hidden) form.reset();
+    else form.elements.namedItem("what_students_raised").focus();
+  });
+  section.append(toggle, form);
+}
+
+function renderStudentUpdate(entry, action, reportId, data, query) {
+  const update = action.student_update;
+  const staff = data.role === "staff";
+  if (!update && !staff) return;
+  const section = element("section", "", "student-update");
+  section.append(element("h4", "Student update"));
+  const payload = { report_id: reportId, action_id: action.id };
+  if (update) {
+    payload.revision = update.revision;
+    const preview = element("pre", update.preview, "student-update-preview");
+    preview.tabIndex = -1;
+    preview.setAttribute("aria-label", "Student update preview");
+    section.append(element("p", update.approved ? "Approved for student sharing" : "Draft awaiting review"), preview);
+    if (staff && update.approved) section.append(copyStudentUpdate(query, payload, preview));
+    if (!staff && !update.approved && update.edited_by !== data.username) {
+      section.append(element("p", "Before approving this wording for students, check for names, raw comments, hidden figures and safeguarding details."));
+      section.append(workflowForm(query, "Approve student update", { ...payload, operation: "approve_update" }));
+    }
+  }
+  if (staff) studentUpdateEditor(section, query, payload, update);
+  entry.append(section);
 }
 
 async function loadReport() {

@@ -102,6 +102,30 @@ The register uses the existing aggregate suppression rules when creating a draft
 
 Run `py -m unittest discover -v` to check the survey, dashboard, report approval, and action register.
 
+## Try a student update on Windows
+
+Use the synthetic `demo-data/action-register.sqlite3` database from the action walkthrough above. If it has no verified action yet, complete that walkthrough first. Stop any previous server on port 8002 with **Ctrl+C**, then start the updated dashboard.
+
+```powershell
+Set-Location 'C:\Users\PC\Documents\Feedback Loop System'
+py -m unittest discover -v
+$actionDb = 'demo-data/action-register.sqlite3'
+py app.py --db $actionDb init
+py app.py --db $actionDb admin-user baobab-staff --school baobab-demo --role staff
+py app.py --db $actionDb serve --port 8002
+```
+
+The `init` command adds the student update tables while keeping the existing reports and actions. Choose a password for the Baobab test account when prompted. Use the Acacia passwords from the action walkthrough, or reset them with its `admin-user` commands.
+
+1. Open [http://127.0.0.1:8002/admin](http://127.0.0.1:8002/admin). Sign in as **acacia-staff** and find the **Verified** action under **Report approval and action register**. Select **Create student update**.
+2. Enter **Students asked for more time for questions in lessons.** for **What students raised** and **Teachers added time for questions before lessons end.** for **What the school did**. Pick a date for **When we’ll share another update** and select **Save draft**.
+3. Sign in as **acacia-reviewer**. Read the student update preview on the same action and select **Approve student update**.
+4. Sign back in as **acacia-staff**. Select **Copy student update** and paste into Notepad to check the three plain-text sections. The copy command does not record that the update was shared.
+5. Select **Edit student update**, change the date and save. The latest revision shows **Draft awaiting review** and the copy button is unavailable until the reviewer approves the new wording.
+6. Sign in as **baobab-staff**. Only Baobab appears in the school selector. The automated tests also send direct requests with Acacia's report and action IDs and verify that they return `404`.
+
+Each verified action has one student update with a revision history. Start with facts already cleared for students and use plain language. The editor starts blank, and the preview and copy use only the three update fields. Staff and reviewers are responsible for keeping manually entered names, raw comments, hidden figures and safeguarding details out of the wording.
+
 ## Local settings
 
 - The default database is `demo-data/feedback.sqlite3`. `init` preserves existing demo records. For a clean run, use `py app.py --db demo-data/fresh.sqlite3 init` and put the same `--db demo-data/fresh.sqlite3` before `serve`, `status` and `invite`.

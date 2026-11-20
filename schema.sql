@@ -151,3 +151,32 @@ CREATE TABLE IF NOT EXISTS action_events (
 
 CREATE INDEX IF NOT EXISTS report_versions_by_window ON report_versions(window_id);
 CREATE INDEX IF NOT EXISTS action_events_by_action ON action_events(action_id, id);
+
+CREATE TABLE IF NOT EXISTS student_update_revisions (
+    action_id TEXT NOT NULL REFERENCES actions(id),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    what_students_raised TEXT NOT NULL,
+    what_school_did TEXT NOT NULL,
+    next_update_date TEXT NOT NULL,
+    edited_by TEXT NOT NULL REFERENCES administrators(username),
+    edited_at INTEGER NOT NULL,
+    approved_by TEXT REFERENCES administrators(username),
+    approved_at INTEGER,
+    PRIMARY KEY (action_id, revision),
+    CHECK ((approved_by IS NULL) = (approved_at IS NULL)),
+    CHECK (approved_by != edited_by)
+);
+
+CREATE TRIGGER IF NOT EXISTS freeze_student_update_content
+BEFORE UPDATE OF action_id, revision, what_students_raised, what_school_did,
+                 next_update_date, edited_by, edited_at ON student_update_revisions
+BEGIN
+    SELECT RAISE(ABORT, 'Student update revision wording is fixed');
+END;
+
+CREATE TRIGGER IF NOT EXISTS freeze_student_update_approval
+BEFORE UPDATE OF approved_by, approved_at ON student_update_revisions
+WHEN OLD.approved_by IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'Student update revision is approved');
+END;

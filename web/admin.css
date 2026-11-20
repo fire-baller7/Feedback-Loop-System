@@ -59,6 +59,18 @@ button:disabled { cursor: wait; opacity: .65; }
 .workflow-form textarea { width: 100%; min-height: 4.5rem; padding: .4rem .65rem; font: inherit; border: 1px solid #76958a; border-radius: .45rem; resize: vertical; }
 .workflow-history { padding-inline-start: 1.4rem; }
 .workflow-history li { margin-block: .35rem; white-space: pre-wrap; }
+.student-update { margin-top: 1rem; padding: 1rem; background: #edf4f1; border-radius: .55rem; }
+.student-update h4 { margin: 0 0 .35rem; }
+.student-update button { margin-top: .55rem; }
+.student-update-preview {
+  padding: .75rem;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: .45rem;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .ratings ol, .metric-list { list-style: none; margin: 0; padding: 0; }
 .priority-options:not(:empty) { border-top: 1px solid var(--border); padding: .75rem 1.25rem 1rem; }
 .metric { margin-top: .45rem; font-size: .9rem; }

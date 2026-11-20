@@ -54,6 +54,32 @@ def action_history(db, action_id):
     )]
 
 
+def latest_student_update(db, action_id):
+    return db.execute(
+        "SELECT * FROM student_update_revisions WHERE action_id = ? ORDER BY revision DESC LIMIT 1",
+        (action_id,),
+    ).fetchone()
+
+
+def student_update_text(update):
+    next_date = date.fromisoformat(update["next_update_date"])
+    return (
+        f"What students raised\n{update['what_students_raised']}\n\n"
+        f"What the school did\n{update['what_school_did']}\n\n"
+        f"When we’ll share another update\n{next_date.day} {next_date:%B %Y}"
+    )
+
+
+def student_update_preview(update):
+    if update is None:
+        return None
+    return {
+        **{key: update[key] for key in ("revision", "what_students_raised", "what_school_did", "next_update_date", "edited_by")},
+        "approved": update["approved_by"] is not None,
+        "preview": student_update_text(update),
+    }
+
+
 def period_closed(window):
     return window["status"] == "closed" or window["closes_at"] <= int(time.time())
 
@@ -84,7 +110,10 @@ def register(path, token, school, period, minimum):
             ).fetchone()
             report["action"] = None
             if action:
-                report["action"] = {**action, "history": action_history(db, action["id"])}
+                history = action_history(db, action["id"])
+                report["action"] = {**action, "history": history}
+                if history and history[-1]["state"] == "verified":
+                    report["action"]["student_update"] = student_update_preview(latest_student_update(db, action["id"]))
             result["reports"].append(report)
         return result
 
@@ -173,6 +202,86 @@ def change_action(db, report, payload, username, role):
     return {"id": action_id}
 
 
+STUDENT_UPDATE_FIELDS = ("what_students_raised", "what_school_did", "next_update_date")
+STUDENT_UPDATE_OPERATIONS = {"draft_update", "edit_update", "approve_update", "copy_update"}
+
+
+def save_student_update(db, action_id, current, payload, username):
+    raised = " ".join(text(payload, "what_students_raised", 280).split())
+    did = " ".join(text(payload, "what_school_did", 280).split())
+    next_date = text(payload, "next_update_date", 10)
+    try:
+        if date.fromisoformat(next_date).isoformat() != next_date:
+            raise ValueError()
+    except ValueError:
+        raise survey.SurveyError(422, "invalid_next_update_date", "Choose a real date for the next student update.") from None
+
+    fields = (raised, did, next_date)
+    if current is not None and tuple(current[key] for key in STUDENT_UPDATE_FIELDS) == fields:
+        return {"revision": current["revision"]}
+    revision = 1 if current is None else current["revision"] + 1
+    db.execute(
+        """INSERT INTO student_update_revisions
+           (action_id, revision, what_students_raised, what_school_did, next_update_date, edited_by, edited_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (action_id, revision, *fields, username, int(time.time())),
+    )
+    return {"revision": revision}
+
+
+def student_update(db, report, payload, username, role, operation):
+    action_id = text(payload, "action_id", 36)
+    action = db.execute(
+        """SELECT (SELECT state FROM action_events WHERE action_id = a.id ORDER BY id DESC LIMIT 1) AS state
+           FROM actions a WHERE a.id = ? AND a.report_id = ?""",
+        (action_id, report["id"]),
+    ).fetchone()
+    if action is None:
+        raise unavailable()
+    if report["approved_by"] is None or action["state"] != "verified":
+        raise conflict("Verify the action before using a student update.")
+    if operation == "approve_update" and role != "reviewer":
+        raise forbidden("Only school reviewers can approve a student update.")
+    if operation != "approve_update" and role != "staff":
+        raise forbidden("Only school staff can draft, edit or copy student updates.")
+
+    allowed = {"operation", "report_id", "action_id"}
+    if operation != "draft_update":
+        allowed.add("revision")
+    if operation in ("draft_update", "edit_update"):
+        allowed.update(STUDENT_UPDATE_FIELDS)
+    if set(payload) != allowed:
+        raise survey.SurveyError(422, "invalid_workflow", "Send only the fields for this student update operation.")
+
+    current = latest_student_update(db, action_id)
+    if operation == "draft_update":
+        if current is not None:
+            raise conflict("This action already has a student update. Edit the existing update.")
+        return save_student_update(db, action_id, None, payload, username)
+
+    revision = payload["revision"]
+    if type(revision) is not int or revision < 1:
+        raise survey.SurveyError(422, "invalid_workflow", "Supply the revision of the student update you are using.")
+    if current is None or current["revision"] != revision:
+        raise conflict("The student update has changed. Reload it and review the latest wording.")
+    if operation == "edit_update":
+        return save_student_update(db, action_id, current, payload, username)
+    if operation == "copy_update":
+        if current["approved_by"] is None:
+            raise conflict("Approve the current student update before copying it.")
+        return {"text": student_update_text(current)}
+
+    if username == current["edited_by"]:
+        raise forbidden("A different reviewer assigned to this school must approve this revision.")
+    if current["approved_by"] is not None:
+        raise conflict("This revision is already approved.")
+    db.execute(
+        "UPDATE student_update_revisions SET approved_by = ?, approved_at = ? WHERE action_id = ? AND revision = ?",
+        (username, int(time.time()), action_id, revision),
+    )
+    return {"revision": revision}
+
+
 def update(path, token, school, period, minimum, payload):
     with closing(survey.connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -211,4 +320,6 @@ def update(path, token, school, period, minimum, payload):
             return create_action(db, report, payload, username, school)
         if operation == "change_action":
             return change_action(db, report, payload, username, role)
+        if operation in STUDENT_UPDATE_OPERATIONS:
+            return student_update(db, report, payload, username, role, operation)
         raise survey.SurveyError(422, "invalid_workflow", "Choose a supported operation.")
