@@ -13,6 +13,7 @@ from urllib.parse import parse_qs
 import admin
 import dashboard_demo
 import survey
+import workflow
 
 
 HOST = "127.0.0.1"
@@ -100,9 +101,10 @@ class SurveyHandler(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         db_path = self.server.db_path
         token = self.admin_token()
-        if method == "POST" and path in ("/api/admin/login", "/api/admin/logout"):
+        if method == "POST":
             if self.headers.get_all("Origin", []) != [f"http://{host}"]:
-                raise survey.SurveyError(403, "invalid_origin", "Open the dashboard to sign in or sign out.")
+                raise survey.SurveyError(403, "invalid_origin", "Use the dashboard to make this change.")
+        if method == "POST" and path in ("/api/admin/login", "/api/admin/logout"):
             if path.endswith("/login"):
                 self.server.login_limiter.check()
                 token = admin.login(db_path, self.request_json(), token)
@@ -114,15 +116,20 @@ class SurveyHandler(BaseHTTPRequestHandler):
             return self.send_json(200, {}, (("Set-Cookie", cookie),))
         if method == "GET" and path == "/api/admin/schools":
             return self.send_json(200, admin.list_schools(db_path, token))
-        if method == "GET" and path == "/api/admin/report":
+        if path == "/api/admin/workflow" or (method == "GET" and path == "/api/admin/report"):
             try:
                 scope = parse_qs(query, strict_parsing=True, max_num_fields=2)
                 if set(scope) != {"school", "period"} or any(len(values) != 1 for values in scope.values()):
                     raise ValueError()
             except ValueError:
                 raise survey.SurveyError(400, "invalid_scope", "Choose one school and one survey period.") from None
-            report = admin.report(db_path, token, scope["school"][0], scope["period"][0], self.server.privacy_minimum)
-            return self.send_json(200, report)
+            args = (db_path, token, scope["school"][0], scope["period"][0], self.server.privacy_minimum)
+            if path == "/api/admin/report":
+                return self.send_json(200, admin.report(*args))
+            if method == "GET":
+                return self.send_json(200, workflow.register(*args))
+            if method == "POST":
+                return self.send_json(200, workflow.update(*args, self.request_json()))
         self.send_json(404, {"code": "not_found", "message": "This route is unavailable."})
 
     def dispatch(self, method):
@@ -212,6 +219,7 @@ def main():
     account = commands.add_parser("admin-user", help="Create or update an administrator's password and school access")
     account.add_argument("username")
     account.add_argument("--school", action="append", required=True, help="School ID, repeat to grant more than one")
+    account.add_argument("--role", choices=("staff", "reviewer"), default="staff", help="Role for the listed schools")
     for name, description in (("invite", "Issue one single-use invitation"), ("serve", "Start the loopback HTTP server")):
         command = commands.add_parser(name, help=description)
         command.add_argument("--port", type=int, metavar="PORT", default=PORT)
@@ -244,8 +252,8 @@ def main():
             password = getpass.getpass("Administrator password (15–128 characters): ")
             if password != getpass.getpass("Repeat password: "):
                 raise ValueError("Passwords did not match.")
-            admin.configure_account(args.db, args.username, password, args.school)
-            print(f"Administrator {args.username} assigned to {', '.join(sorted(set(args.school)))}.")
+            admin.configure_account(args.db, args.username, password, args.school, role=args.role)
+            print(f"Administrator {args.username} assigned as {args.role} for {', '.join(sorted(set(args.school)))}.")
         else:
             with SurveyServer(args.db, args.port, args.privacy_minimum) as server:
                 print(f"Synthetic survey running at http://{HOST}:{args.port}/. Press Ctrl+C to stop.", flush=True)

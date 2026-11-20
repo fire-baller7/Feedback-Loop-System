@@ -49,6 +49,16 @@ button:disabled { cursor: wait; opacity: .65; }
 #valid-responses.suppressed { font-size: 1.15rem; display: inline-block; margin-block: .5rem; }
 .summary p { font-size: .875rem; }
 .report-section { margin-bottom: 1rem; }
+#workflow-content:not(:empty) { padding: 0 1.25rem 1rem; }
+.workflow-entry { border-top: 1px solid var(--border); margin-top: 1rem; padding-top: 1rem; }
+.workflow-entry h3 { margin: 0; }
+.workflow-entry p, .workflow-entry li { overflow-wrap: anywhere; }
+.workflow-entry p { margin-block: .35rem; }
+.workflow-form label { margin-top: .65rem; }
+.workflow-form button { margin-top: .65rem; }
+.workflow-form textarea { width: 100%; min-height: 4.5rem; padding: .4rem .65rem; font: inherit; border: 1px solid #76958a; border-radius: .45rem; resize: vertical; }
+.workflow-history { padding-inline-start: 1.4rem; }
+.workflow-history li { margin-block: .35rem; white-space: pre-wrap; }
 .ratings ol, .metric-list { list-style: none; margin: 0; padding: 0; }
 .priority-options:not(:empty) { border-top: 1px solid var(--border); padding: .75rem 1.25rem 1rem; }
 .metric { margin-top: .45rem; font-size: .9rem; }

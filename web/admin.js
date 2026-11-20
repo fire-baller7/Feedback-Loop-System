@@ -42,6 +42,9 @@ function clearReport() {
   byId("total-submissions").textContent = "";
   byId("valid-responses").textContent = "";
   byId("privacy-note").textContent = "";
+  byId("workflow").hidden = true;
+  byId("workflow-content").replaceChildren();
+  byId("workflow-summary").textContent = "";
 }
 
 function showLogin(message = "", isError = false) {
@@ -132,6 +135,140 @@ function renderReport(data) {
   report.hidden = false;
 }
 
+const workflowStates = { agreed: "Agreed", in_progress: "In progress", completed: "Completed", verified: "Verified" };
+
+function reportQuery() {
+  return new URLSearchParams({ school: schoolSelect.value, period: periodSelect.value }).toString();
+}
+
+function workflowField(name, label, control) {
+  const field = element("label", label);
+  control.name = name;
+  control.required = true;
+  field.append(control);
+  return field;
+}
+
+function workflowSelect(name, label, options) {
+  const select = document.createElement("select");
+  select.add(new Option("Choose an option", ""));
+  for (const [value, title] of options) select.add(new Option(title, value));
+  return workflowField(name, label, select);
+}
+
+function workflowText(name, label) {
+  const input = document.createElement("textarea");
+  input.maxLength = 500;
+  return workflowField(name, label, input);
+}
+
+function workflowForm(query, label, payload, fields = []) {
+  const form = element("form", "", "workflow-form");
+  const button = element("button", label);
+  form.method = "post";
+  form.append(...fields, button);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    try {
+      await request(`workflow?${query}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, ...Object.fromEntries(new FormData(form)) }),
+      });
+      if (query === reportQuery() && button.isConnected) await loadReport();
+    } catch (error) {
+      if (!button.isConnected || query !== reportQuery()) return;
+      if (error.status === 401) showLogin("Your session has ended. Sign in again.");
+      else status(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return form;
+}
+
+function renderWorkflow(data, query) {
+  const content = byId("workflow-content");
+  const summary = byId("workflow-summary");
+  const staff = data.role === "staff";
+  summary.textContent = data.closed
+    ? `Signed in as ${data.role}. Use synthetic operational notes without student details.`
+    : "Report approval and actions are available after the survey period closes.";
+  content.replaceChildren();
+  byId("workflow").hidden = false;
+  if (!data.closed) return;
+  if (staff && data.findings.length) {
+    const choices = data.findings.map(({ id, prompt }) => [id, `${id} · ${prompt}`]);
+    content.append(workflowForm(query, "Draft report", { operation: "draft" }, [
+      workflowSelect("finding_id", "Finding to include", choices),
+    ]));
+  } else if (!data.reports.length) {
+    content.append(element("p", "No report versions are available for this period."));
+  }
+  for (const version of data.reports) {
+    const { finding, action } = version;
+    const entry = element("article", "", "workflow-entry");
+    const approval = version.approved_by ? `Approved by ${version.approved_by}` : "Draft awaiting approval";
+    entry.append(
+      element("h3", `${finding.id} · ${finding.prompt}`),
+      element("p", `${approval} · Version ${version.id}`, "rating-count"),
+      element("p", `${finding.valid_ratings} valid ratings`, "rating-count"),
+    );
+    const chart = element("ul", "", "metric-list");
+    chart.setAttribute("role", "list");
+    chart.append(...finding.distribution.map((metric) => chartRow(metric, metric.label.toLowerCase())));
+    entry.append(chart);
+    if (!version.approved_by && !staff && version.drafted_by !== data.username) {
+      entry.append(workflowForm(query, "Approve report", { operation: "approve", report_id: version.id }));
+    }
+    if (version.approved_by && staff && !action && data.owners.length) {
+      const dueDate = document.createElement("input");
+      dueDate.type = "date";
+      entry.append(workflowForm(query, "Create action", {
+        operation: "create_action", report_id: version.id, finding_id: finding.id,
+      }, [
+        workflowText("agreed_action", "Agreed action"),
+        workflowSelect("owner", "Staff owner", data.owners.map((owner) => [owner, owner])),
+        workflowField("due_date", "Due date", dueDate),
+      ]));
+    }
+    if (action) renderAction(entry, action, version.id, data, query);
+    content.append(entry);
+  }
+}
+
+function renderAction(entry, action, reportId, data, query) {
+  const last = action.history.at(-1);
+  entry.append(
+    element("p", action.agreed_action),
+    element("p", `${workflowStates[last.state]} · Owner ${action.owner} · Due ${action.due_date}`),
+  );
+  const history = element("ol", "", "workflow-history");
+  for (const event of action.history) {
+    const when = new Date(event.recorded_at * 1000).toLocaleString();
+    const note = event.note ? ` — ${event.note}` : "";
+    history.append(element("li", `${workflowStates[event.state]} · ${event.actor} · ${when}${note}`));
+  }
+  entry.append(history);
+
+  const base = { operation: "change_action", report_id: reportId, action_id: action.id };
+  if (data.role === "staff" && data.username === action.owner && ["agreed", "in_progress"].includes(last.state)) {
+    const options = [["in_progress", "In progress"]];
+    if (last.state === "in_progress") options.push(["completed", "Completed"]);
+    entry.append(workflowForm(query, "Save update", base, [
+      workflowSelect("state", "Update state", options),
+      workflowText("note", "Progress note or completion evidence"),
+    ]));
+  }
+  if (last.state === "completed" && data.role === "reviewer"
+      && ![action.owner, action.created_by, last.actor].includes(data.username)) {
+    entry.append(workflowForm(query, "Verify action", { ...base, state: "verified" }, [
+      workflowText("note", "Verification note"),
+    ]));
+  }
+}
+
 async function loadReport() {
   reportRequest?.abort();
   clearReport();
@@ -142,11 +279,14 @@ async function loadReport() {
   const controller = new AbortController();
   reportRequest = controller;
   status("Loading results…");
-  const query = new URLSearchParams({ school: schoolSelect.value, period: periodSelect.value });
+  const query = reportQuery();
   try {
     const data = await request(`report?${query}`, { signal: controller.signal });
     if (!controller.signal.aborted) {
       renderReport(data);
+      const workflow = await request(`workflow?${query}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      renderWorkflow(workflow, query);
       status();
     }
   } catch (error) {

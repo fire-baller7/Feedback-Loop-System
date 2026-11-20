@@ -77,6 +77,31 @@ To reset a password, rerun its `admin-user` command with the same database and s
 - `web/admin.html`, `web/admin.css` and `web/admin.js` provide the page structure, responsive styling and dashboard interactions.
 - `app.py` serves the dashboard and provides the admin commands. `schema.sql` defines the administrator, grant and session tables alongside the survey tables.
 
+## Test one action from approval to verification
+
+In PowerShell from the project folder, use a separate synthetic database. The account commands prompt for passwords of 15 to 128 characters.
+
+```powershell
+$actionDb = 'demo-data/action-register.sqlite3'
+py app.py --db $actionDb init
+py app.py --db $actionDb seed-dashboard
+py app.py --db $actionDb admin-user acacia-staff --school acacia-demo --role staff
+py app.py --db $actionDb admin-user acacia-reviewer --school acacia-demo --role reviewer
+py app.py --db $actionDb serve --port 8002
+```
+
+1. Open [http://127.0.0.1:8002/admin](http://127.0.0.1:8002/admin) and sign in as **acacia-staff**. In **Report approval and action register**, choose **Q01** under **Finding to include** and select **Draft report**.
+2. Sign out and sign in as **acacia-reviewer**. On the Q01 draft, select **Approve report**. Note the version ID beside the approval status.
+3. Sign back in as **acacia-staff**. In the approved version, enter **Trial a five-minute lesson check-in** as the agreed action, choose **acacia-staff** as owner, pick a due date, and select **Create action**.
+4. Choose **In progress**, enter **Trial started in the synthetic classroom**, and select **Save update**. Then choose **Completed**, enter **Synthetic trial checklist filed** as completion evidence, and select **Save update** again.
+5. Sign back in as **acacia-reviewer**. Enter **Checked the synthetic trial checklist** and select **Verify action**. Confirm that **Verified** appears under the same Q01 report version and the history shows who recorded each step.
+
+Staff can draft from publishable rating findings in a closed survey period and create an action after a reviewer approves the version. Each draft has its own fixed finding and version ID. There is one action per version and finding. Only the assigned staff owner can record progress and completion. A reviewer from the same school who was uninvolved in creating or completing the action verifies it. Accounts already in the database default to the staff role. When using an existing synthetic database, run `init` to add the new tables before restarting its server.
+
+The register uses the existing aggregate suppression rules when creating a draft. Raising the privacy minimum hides earlier versions and linked actions saved under a lower minimum. Keep evidence notes synthetic and free of student details. The notes are visible to authorised staff and reviewers for that school.
+
+Run `py -m unittest discover -v` to check the survey, dashboard, report approval, and action register.
+
 ## Local settings
 
 - The default database is `demo-data/feedback.sqlite3`. `init` preserves existing demo records. For a clean run, use `py app.py --db demo-data/fresh.sqlite3 init` and put the same `--db demo-data/fresh.sqlite3` before `serve`, `status` and `invite`.

@@ -1,5 +1,6 @@
 import json
 import secrets
+import time
 import unittest
 import uuid
 from contextlib import closing
@@ -66,6 +67,112 @@ class AdministratorDashboardTests(unittest.TestCase):
     def report(self, cookie, school=ACACIA, period=None):
         query = urlencode({"school": school, "period": period or f"{school}-pilot"})
         return self.request("GET", f"/api/admin/report?{query}", cookie=cookie)[:2]
+
+    def workflow(self, cookie, payload=None, *, school=ACACIA, period=None, origin=None):
+        query = urlencode({"school": school, "period": period or f"{school}-pilot"})
+        method = "POST" if payload is not None else "GET"
+        return self.request(method, f"/api/admin/workflow?{query}", cookie=cookie, payload=payload,
+                            origin=self.origin if origin is None else origin)[:2]
+
+    def workflow_account(self, username, school=ACACIA, role="reviewer"):
+        admin.configure_account(self.path, username, PASSWORD, [school], role=role)
+        return self.sign_in(username)
+
+    def test_approved_finding_tracks_one_action_to_independent_verification(self):
+        staff = self.sign_in()
+        reviewer = self.workflow_account("reviewer")
+        draft = {"operation": "draft", "finding_id": "Q01"}
+        self.assertEqual(self.workflow(reviewer, draft)[0], 403)
+        status, result = self.workflow(staff, draft)
+        self.assertEqual(status, 200)
+        report_id = result["id"]
+        new_action = {
+            "operation": "create_action", "report_id": report_id, "finding_id": "Q01",
+            "owner": "acacia-admin", "due_date": "2027-01-15", "agreed_action": "Trial a new lesson check-in.",
+        }
+        self.assertEqual(self.workflow(staff, new_action)[0], 409)
+        approve = {"operation": "approve", "report_id": report_id}
+        self.assertEqual(self.workflow(staff, approve)[0], 403)
+        self.assertEqual(self.workflow(reviewer, approve)[0], 200)
+        self.assertEqual(self.workflow(reviewer, approve)[0], 409)
+        self.assertEqual(self.workflow(staff, {**new_action, "finding_id": "Q04"})[0], 404)
+        self.assertEqual(self.workflow(staff, {**new_action, "due_date": "2027-02-30"})[0], 422)
+        self.assertEqual(self.workflow(staff, {**new_action, "owner": "reviewer"})[0], 422)
+        status, result = self.workflow(staff, new_action)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.workflow(staff, new_action)[0], 409)
+        update = {"operation": "change_action", "report_id": report_id, "action_id": result["id"]}
+        self.assertEqual(self.workflow(reviewer, {**update, "state": "verified", "note": "Too early"})[0], 409)
+        self.assertEqual(self.workflow(staff, {**update, "state": "completed", "note": "Skipped a step"})[0], 409)
+        self.assertEqual(self.workflow(reviewer, {**update, "state": "in_progress", "note": "Wrong role"})[0], 403)
+        self.assertEqual(self.workflow(staff, {**update, "state": "in_progress", "note": "Trial started"})[0], 200)
+        self.assertEqual(self.workflow(staff, {**update, "state": "completed", "note": ""})[0], 422)
+        self.assertEqual(self.workflow(staff, {**update, "state": "completed", "note": "Trial checklist filed"})[0], 200)
+        verify = {**update, "state": "verified", "note": "Checked the trial checklist"}
+        self.assertEqual(self.workflow(staff, verify)[0], 403)
+        self.assertEqual(self.workflow(reviewer, verify)[0], 200)
+        self.assertEqual(self.workflow(reviewer, verify)[0], 409)
+        second = self.workflow(staff, draft)[1]["id"]
+        self.assertNotEqual(second, report_id)
+        reports = {row["id"]: row for row in self.workflow(staff)[1]["reports"]}
+        action = reports[report_id]["action"]
+        self.assertEqual((reports[report_id]["finding"]["id"], reports[report_id]["approved_by"]), ("Q01", "reviewer"))
+        self.assertEqual((action["owner"], action["due_date"]), ("acacia-admin", "2027-01-15"))
+        self.assertEqual([event["state"] for event in action["history"]], ["agreed", "in_progress", "completed", "verified"])
+        self.assertEqual(action["history"][-2]["note"], "Trial checklist filed")
+        self.assertEqual(action["history"][-1]["actor"], "reviewer")
+        self.assertIsNone(reports[second]["action"])
+
+    def test_workflow_respects_school_permissions_and_privacy(self):
+        staff = self.sign_in()
+        outsider = self.workflow_account("baobab-reviewer", BAOBAB)
+        draft = {"operation": "draft", "finding_id": "Q01"}
+        self.assertEqual(self.workflow(None)[0], 401)
+        self.assertEqual(self.workflow(staff, draft, origin="https://example.com")[0], 403)
+        with closing(survey.connect(self.path)) as db:
+            period = f"{ACACIA}-pilot"
+            closes_at = db.execute("SELECT closes_at FROM survey_windows WHERE id = ?", (period,)).fetchone()[0]
+            db.execute("UPDATE survey_windows SET status = 'open', closes_at = ? WHERE id = ?",
+                       (int(time.time()) + 3600, period))
+            self.assertFalse(self.workflow(staff)[1]["closed"])
+            self.assertEqual(self.workflow(staff, draft)[0], 409)
+            db.execute("UPDATE survey_windows SET closes_at = ? WHERE id = ?", (closes_at, period))
+            self.assertTrue(self.workflow(staff)[1]["closed"])
+        self.assertEqual(self.workflow(staff, {**draft, "finding_id": "Q02"})[0], 404)
+        self.assertEqual(self.workflow(staff, {**draft, "finding_id": "Q03"})[0], 404)
+        report_id = self.workflow(staff, draft)[1]["id"]
+        approve = {"operation": "approve", "report_id": report_id}
+        self.assertEqual(self.workflow(outsider)[0], 404)
+        self.assertEqual(self.workflow(outsider, approve)[0], 404)
+        self.assertEqual(self.workflow(outsider, approve, school=BAOBAB)[0], 404)
+        self.assertEqual(self.workflow(outsider, {"operation": "change_action", "report_id": report_id})[0], 404)
+        self.assertEqual(self.workflow(outsider, school=BAOBAB)[1]["reports"], [])
+        self.server.privacy_minimum = 11
+        self.assertEqual(self.workflow(staff)[1]["reports"], [])
+        self.assertEqual(self.workflow(staff, approve)[0], 404)
+
+    def test_workflow_owner_and_verifier_must_be_different_even_after_role_change(self):
+        staff = self.sign_in()
+        owner = self.workflow_account("action-owner", role="staff")
+        reviewer = self.workflow_account("reviewer")
+        report_id = self.workflow(staff, {"operation": "draft", "finding_id": "Q01"})[1]["id"]
+        self.assertEqual(self.workflow(reviewer, {"operation": "approve", "report_id": report_id})[0], 200)
+        action_id = self.workflow(staff, {
+            "operation": "create_action", "report_id": report_id, "finding_id": "Q01",
+            "owner": "action-owner", "due_date": "2027-01-15", "agreed_action": "Trial a classroom check-in.",
+        })[1]["id"]
+        update = {"operation": "change_action", "report_id": report_id, "action_id": action_id, "note": "Synthetic note"}
+        self.assertEqual(self.workflow(staff, {**update, "state": "in_progress"})[0], 403)
+        self.assertEqual(self.workflow(owner, {**update, "state": "in_progress"})[0], 200)
+        self.assertEqual(self.workflow(owner, {**update, "state": "completed"})[0], 200)
+        verify = {**update, "state": "verified"}
+        outsider = self.workflow_account("baobab-reviewer", BAOBAB)
+        self.assertEqual(self.workflow(outsider, verify)[0], 404)
+        self.assertEqual(self.workflow(outsider, verify, school=BAOBAB)[0], 404)
+        promoted = self.workflow_account("action-owner")
+        self.assertEqual(self.workflow(owner, verify)[0], 401)
+        self.assertEqual(self.workflow(promoted, verify)[0], 403)
+        self.assertEqual(self.workflow(reviewer, verify)[0], 200)
 
     def test_login_is_required_and_protected(self):
         invitation = survey.issue_invitation(self.path)

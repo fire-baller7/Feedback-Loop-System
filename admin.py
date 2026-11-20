@@ -39,13 +39,15 @@ def password_hash(password, salt):
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 600_000)
 
 
-def configure_account(path, username, password, schools):
+def configure_account(path, username, password, schools, *, role="staff"):
     if not USERNAME.fullmatch(username):
         raise ValueError("Use 1–64 lowercase letters, digits, dots, underscores or hyphens for the username. Start with a letter or digit.")
     if not 15 <= len(password) <= 128:
         raise ValueError("Use a password from 15 to 128 characters long.")
     if not schools:
         raise ValueError("Assign at least one school.")
+    if role not in ("staff", "reviewer"):
+        raise ValueError("Choose the staff or reviewer role.")
     salt = secrets.token_bytes(16)
     verifier = password_hash(password, salt)
     with closing(survey.connect(path)) as db, db:
@@ -61,10 +63,10 @@ def configure_account(path, username, password, schools):
             (username, salt, verifier),
         )
         db.execute("DELETE FROM administrator_schools WHERE username = ?", (username,))
-        db.executemany(
-            "INSERT INTO administrator_schools VALUES (?, ?)",
-            [(username, school_id) for school_id in sorted(set(schools))],
-        )
+        grants = [(username, school_id) for school_id in sorted(set(schools))]
+        db.executemany("INSERT INTO administrator_schools VALUES (?, ?)", grants)
+        if role == "reviewer":
+            db.executemany("INSERT INTO administrator_reviewers VALUES (?, ?)", grants)
         db.execute("DELETE FROM administrator_sessions WHERE username = ?", (username,))
 
 
@@ -196,57 +198,66 @@ def priority_metrics(question, frequencies, total, valid, minimum):
     return {"respondents": respondents, "options": sorted(options, key=lambda option: -option["count"])}
 
 
+def authorized_period(db, username, school_id, period_id):
+    window = db.execute(
+        """SELECT w.id, w.status, w.closes_at, v.registry_json FROM administrator_schools g
+           JOIN survey_windows w ON w.school_id = g.school_id
+           JOIN survey_versions v ON v.id = w.version_id
+           WHERE g.username = ? AND g.school_id = ? AND w.id = ?""",
+        (username, school_id, period_id),
+    ).fetchone()
+    if window is None:
+        raise survey.SurveyError(404, "period_unavailable", "This school and survey period are unavailable.")
+    return window
+
+
 def report(path, token, school_id, period_id, minimum):
     with closing(survey.connect(path)) as db, db:
         db.execute("BEGIN")
-        username = session_user(db, token)
-        window = db.execute(
-            """SELECT v.registry_json FROM administrator_schools g
-               JOIN survey_windows w ON w.school_id = g.school_id
-               JOIN survey_versions v ON v.id = w.version_id
-               WHERE g.username = ? AND g.school_id = ? AND w.id = ?""",
-            (username, school_id, period_id),
-        ).fetchone()
-        if window is None:
-            raise survey.SurveyError(404, "period_unavailable", "This school and survey period are unavailable.")
-        counts = db.execute(
-            """SELECT count(*) AS total,
-                      count(CASE WHEN EXISTS (
-                          SELECT 1 FROM answers a WHERE a.submission_id = s.id AND a.value_json IS NOT NULL
-                      ) THEN 1 END) AS valid
-               FROM submissions s WHERE s.window_id = ? AND s.status = 'accepted'""",
-            (period_id,),
-        ).fetchone()
-        result = {
-            "version": 2, "minimum": minimum, "total_submissions": None, "valid_responses": None,
-            "questions": [], "priorities": None,
-        }
-        total, valid = counts["total"], counts["valid"]
-        if total < minimum:
-            return result
-        result["total_submissions"] = total
-        if publishable(valid, total, minimum):
-            result["valid_responses"] = valid
-        registry = json.loads(window["registry_json"])
-        rating_values = {str(code): code for code, _ in registry["rating_options"] if type(code) is int}
-        frequencies = defaultdict(dict)
-        for row in db.execute(
-            """SELECT a.question_id, a.value_json, count(*) AS frequency
-               FROM submissions s JOIN answers a ON a.submission_id = s.id
-               WHERE s.window_id = ? AND s.status = 'accepted' AND a.value_json IS NOT NULL
-               GROUP BY a.question_id, a.value_json""",
-            (period_id,),
-        ):
-            frequencies[row["question_id"]][row["value_json"]] = row["frequency"]
-        for question in registry["questions"]:
-            counts_by_value = frequencies[question["id"]]
-            if question["kind"] == "rating":
-                ratings = Counter({rating_values[value]: n for value, n in counts_by_value.items()
-                                   if value in rating_values})
-                result["questions"].append({
-                    "id": question["id"], "prompt": question["prompt"],
-                    **rating_metrics(ratings, total, valid, minimum),
-                })
-            elif question["kind"] == "priorities":
-                result["priorities"] = priority_metrics(question, counts_by_value, total, valid, minimum)
+        window = authorized_period(db, session_user(db, token), school_id, period_id)
+        return report_data(db, window, minimum)
+
+
+def report_data(db, window, minimum):
+    period_id = window["id"]
+    counts = db.execute(
+        """SELECT count(*) AS total,
+                  count(CASE WHEN EXISTS (
+                      SELECT 1 FROM answers a WHERE a.submission_id = s.id AND a.value_json IS NOT NULL
+                  ) THEN 1 END) AS valid
+           FROM submissions s WHERE s.window_id = ? AND s.status = 'accepted'""",
+        (period_id,),
+    ).fetchone()
+    result = {
+        "version": 2, "minimum": minimum, "total_submissions": None, "valid_responses": None,
+        "questions": [], "priorities": None,
+    }
+    total, valid = counts["total"], counts["valid"]
+    if total < minimum:
         return result
+    result["total_submissions"] = total
+    if publishable(valid, total, minimum):
+        result["valid_responses"] = valid
+    registry = json.loads(window["registry_json"])
+    rating_values = {str(code): code for code, _ in registry["rating_options"] if type(code) is int}
+    frequencies = defaultdict(dict)
+    for row in db.execute(
+        """SELECT a.question_id, a.value_json, count(*) AS frequency
+           FROM submissions s JOIN answers a ON a.submission_id = s.id
+           WHERE s.window_id = ? AND s.status = 'accepted' AND a.value_json IS NOT NULL
+           GROUP BY a.question_id, a.value_json""",
+        (period_id,),
+    ):
+        frequencies[row["question_id"]][row["value_json"]] = row["frequency"]
+    for question in registry["questions"]:
+        counts_by_value = frequencies[question["id"]]
+        if question["kind"] == "rating":
+            ratings = Counter({rating_values[value]: n for value, n in counts_by_value.items()
+                               if value in rating_values})
+            result["questions"].append({
+                "id": question["id"], "prompt": question["prompt"],
+                **rating_metrics(ratings, total, valid, minimum),
+            })
+        elif question["kind"] == "priorities":
+            result["priorities"] = priority_metrics(question, counts_by_value, total, valid, minimum)
+    return result

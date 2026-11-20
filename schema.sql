@@ -92,3 +92,62 @@ CREATE TABLE IF NOT EXISTS administrator_sessions (
 
 CREATE INDEX IF NOT EXISTS administrator_sessions_by_user ON administrator_sessions (username);
 CREATE INDEX IF NOT EXISTS submissions_by_window ON submissions (window_id);
+
+CREATE TABLE IF NOT EXISTS administrator_reviewers (
+    username TEXT NOT NULL,
+    school_id TEXT NOT NULL,
+    PRIMARY KEY (username, school_id),
+    FOREIGN KEY (username, school_id) REFERENCES administrator_schools(username, school_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS report_versions (
+    id TEXT PRIMARY KEY,
+    window_id TEXT NOT NULL REFERENCES survey_windows(id),
+    finding_id TEXT NOT NULL,
+    finding_json TEXT NOT NULL,
+    privacy_minimum INTEGER NOT NULL CHECK (privacy_minimum >= 2),
+    drafted_by TEXT NOT NULL REFERENCES administrators(username),
+    drafted_at INTEGER NOT NULL,
+    approved_by TEXT REFERENCES administrators(username),
+    approved_at INTEGER,
+    CHECK ((approved_by IS NULL) = (approved_at IS NULL)),
+    CHECK (approved_by != drafted_by),
+    UNIQUE (id, finding_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS freeze_report_finding
+BEFORE UPDATE OF id, window_id, finding_id, finding_json, privacy_minimum, drafted_by, drafted_at ON report_versions
+BEGIN
+    SELECT RAISE(ABORT, 'Report version findings are fixed');
+END;
+
+CREATE TRIGGER IF NOT EXISTS freeze_report_approval
+BEFORE UPDATE OF approved_by, approved_at ON report_versions
+WHEN OLD.approved_by IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'Report version is approved');
+END;
+
+CREATE TABLE IF NOT EXISTS actions (
+    id TEXT PRIMARY KEY,
+    report_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    agreed_action TEXT NOT NULL,
+    owner TEXT NOT NULL REFERENCES administrators(username),
+    due_date TEXT NOT NULL,
+    created_by TEXT NOT NULL REFERENCES administrators(username),
+    UNIQUE (report_id, finding_id),
+    FOREIGN KEY (report_id, finding_id) REFERENCES report_versions(id, finding_id)
+);
+
+CREATE TABLE IF NOT EXISTS action_events (
+    id INTEGER PRIMARY KEY,
+    action_id TEXT NOT NULL REFERENCES actions(id),
+    state TEXT NOT NULL CHECK (state IN ('agreed', 'in_progress', 'completed', 'verified')),
+    actor TEXT NOT NULL REFERENCES administrators(username),
+    recorded_at INTEGER NOT NULL,
+    note TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS report_versions_by_window ON report_versions(window_id);
+CREATE INDEX IF NOT EXISTS action_events_by_action ON action_events(action_id, id);
