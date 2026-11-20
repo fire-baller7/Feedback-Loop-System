@@ -221,20 +221,25 @@ def submit(path, token, idempotency_key, payload):
         now = int(time.time())
         require_open(context, now)
         answers = validate_submission(payload, context)
-        receipt = str(uuid.uuid4())
-        db.execute(
-            "INSERT INTO submissions VALUES (?, ?, ?, ?, ?, 'accepted')",
-            (receipt, context["window_id"], context["version_id"], context["assent_version"], now),
-        )
-        db.executemany(
-            "INSERT INTO answers VALUES (?, ?, ?, ?)",
-            [(receipt, *answer) for answer in answers],
-        )
-        db.execute(
-            "INSERT INTO redemptions VALUES (?, ?, ?, ?)",
-            (context["token_hash"], idempotency_key, payload_hash, receipt),
-        )
+        receipt = store_submission(db, context, now, answers, idempotency_key, payload_hash)
         return 201, {"receipt": receipt, "replayed": False}
+
+
+def store_submission(db, context, submitted_at, answers, idempotency_key, payload_hash):
+    receipt = str(uuid.uuid4())
+    db.execute(
+        "INSERT INTO submissions VALUES (?, ?, ?, ?, ?, 'accepted')",
+        (receipt, context["window_id"], context["version_id"], context["assent_version"], submitted_at),
+    )
+    db.executemany(
+        "INSERT INTO answers VALUES (?, ?, ?, ?)",
+        [(receipt, *answer) for answer in answers],
+    )
+    db.execute(
+        "INSERT INTO redemptions VALUES (?, ?, ?, ?)",
+        (context["token_hash"], idempotency_key, payload_hash, receipt),
+    )
+    return receipt
 
 
 def counts(path):

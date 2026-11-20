@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Administrator dashboard | FundED Futures</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="page topbar-inner">
+      <p class="brand">FundED <span>Futures</span></p>
+      <button id="sign-out" class="secondary" type="button" hidden>Sign out</button>
+    </div>
+  </header>
+  <main class="page">
+    <section class="intro" aria-labelledby="page-title">
+      <h1 id="page-title">Administrator dashboard</h1>
+      <p id="intro-text">Sign in to view student feedback summaries for your schools.</p>
+    </section>
+    <p id="status" role="status"></p>
+
+    <form id="sign-in" class="panel login" action="/api/admin/login" method="post" hidden>
+      <h2>Administrator sign-in</h2>
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"
+             maxlength="64" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+      <button type="submit">Sign in</button>
+    </form>
+
+    <div id="dashboard" hidden>
+      <section class="panel filters" aria-label="Report filters">
+        <div>
+          <label for="school">School</label>
+          <select id="school"></select>
+        </div>
+        <div>
+          <label for="period">Survey period</label>
+          <select id="period"></select>
+        </div>
+      </section>
+
+      <div id="report" aria-busy="false" hidden>
+        <p id="privacy-note" class="privacy"></p>
+        <dl id="summary" class="summary" hidden>
+          <div class="panel">
+            <dt>Total submissions</dt>
+            <dd id="total-submissions"></dd>
+          </div>
+          <div class="panel">
+            <dt>Submissions with valid answers</dt>
+            <dd>
+              <span id="valid-responses"></span>
+              <p>At least one numeric rating or recorded priority selection.</p>
+            </dd>
+          </div>
+        </dl>
+        <section id="ratings" class="panel ratings" aria-labelledby="ratings-title" hidden>
+          <div class="ratings-header">
+            <h2 id="ratings-title">Question ratings</h2>
+            <p>Averages use numeric ratings from 1 to 5. Skipped answers and non-rating options are excluded.</p>
+          </div>
+          <ol id="questions" role="list"></ol>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

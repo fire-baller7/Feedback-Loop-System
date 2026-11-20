@@ -71,3 +71,24 @@ WHEN NEW.school_id != OLD.school_id OR NEW.version_id != OLD.version_id
 BEGIN
     SELECT RAISE(ABORT, 'Survey window scope is fixed');
 END;
+
+CREATE TABLE IF NOT EXISTS administrators (
+    username TEXT PRIMARY KEY,
+    password_salt BLOB NOT NULL,
+    password_hash BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS administrator_schools (
+    username TEXT NOT NULL REFERENCES administrators(username) ON DELETE CASCADE,
+    school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+    PRIMARY KEY (username, school_id)
+);
+
+CREATE TABLE IF NOT EXISTS administrator_sessions (
+    token_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL REFERENCES administrators(username) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS administrator_sessions_by_user ON administrator_sessions (username);
+CREATE INDEX IF NOT EXISTS submissions_by_window ON submissions (window_id);
