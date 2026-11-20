@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FundED Futures | Student feedback</title>
+  <link rel="stylesheet" href="/survey.css">
+  <script src="/survey.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="brand">FundED Futures</p>
+      <h1>Student feedback</h1>
+      <p id="context" hidden></p>
+    </header>
+    <p id="status" role="status" aria-atomic="true"></p>
+    <section id="welcome" hidden>
+      <h2>Choose whether to take part</h2>
+      <p id="notice"></p>
+      <p id="assent"></p>
+      <div class="actions">
+        <button type="button" id="agree">Yes, continue</button>
+        <button type="button" class="secondary" id="decline">No, leave the survey</button>
+      </div>
+    </section>
+    <form id="survey" hidden>
+      <h2 id="step-title" tabindex="-1"></h2>
+      <p id="instructions"></p>
+      <div id="first"></div>
+      <div id="second" hidden></div>
+      <dl id="review" hidden></dl>
+      <p id="error" role="alert"></p>
+      <div class="actions">
+        <button type="button" class="secondary" id="back">Back</button>
+        <button type="submit" id="next">Continue</button>
+        <button type="button" class="secondary" id="exit">Exit survey</button>
+      </div>
+    </form>
+    <section id="finished" hidden>
+      <h2 id="result-title" tabindex="-1"></h2>
+      <p id="result-message"></p>
+    </section>
+  </main>
+</body>
+</html>
