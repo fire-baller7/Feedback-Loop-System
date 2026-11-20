@@ -4,7 +4,7 @@ import json
 import re
 import secrets
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from contextlib import closing
 from threading import Lock
 
@@ -153,6 +153,49 @@ def publishable(count, total, minimum):
     return count >= minimum and (total == count or total - count >= minimum)
 
 
+def rating_metrics(frequencies, total, valid, minimum):
+    result = {"valid_ratings": None, "completeness": None, "mean": None, "distribution": None}
+    count = sum(frequencies.values())
+    if not (publishable(count, total, minimum) and publishable(count, valid, minimum)):
+        return result
+    result.update(valid_ratings=count, completeness=round(100 * count / total, 1))
+    groups = (
+        ("Unfavourable", frequencies[1] + frequencies[2]),
+        ("Neutral", frequencies[3]),
+        ("Favourable", frequencies[4] + frequencies[5]),
+    )
+    if all(not n or publishable(n, count, minimum) for _, n in groups):
+        result["distribution"] = [
+            {"label": label, "count": n, "percent": round(100 * n / count, 1)}
+            for label, n in groups
+        ]
+        # An exact mean can reveal a rare rating inside a published group.
+        if all(publishable(n, count, minimum) for n in frequencies.values()):
+            result["mean"] = round(sum(value * n for value, n in frequencies.items()) / count, 2)
+    return result
+
+
+def priority_metrics(question, frequencies, total, valid, minimum):
+    respondents = 0
+    selections = Counter()
+    exclusive = set(question["exclusive"])
+    for stored, frequency in frequencies.items():
+        codes = json.loads(stored)
+        # Saved priority rows are validated nonempty arrays. Count respondents once.
+        respondents += frequency
+        for code in codes:
+            if code not in exclusive:
+                selections[code] += frequency
+    if not (publishable(respondents, total, minimum) and publishable(respondents, valid, minimum)):
+        return None
+    options = [
+        {"label": label, "count": selections[code], "percent": round(100 * selections[code] / respondents, 1)}
+        for code, label in question["options"]
+        if publishable(selections[code], respondents, minimum)
+    ]
+    return {"respondents": respondents, "options": sorted(options, key=lambda option: -option["count"])}
+
+
 def report(path, token, school_id, period_id, minimum):
     with closing(survey.connect(path)) as db, db:
         db.execute("BEGIN")
@@ -174,7 +217,10 @@ def report(path, token, school_id, period_id, minimum):
                FROM submissions s WHERE s.window_id = ? AND s.status = 'accepted'""",
             (period_id,),
         ).fetchone()
-        result = {"minimum": minimum, "total_submissions": None, "valid_responses": None, "questions": []}
+        result = {
+            "version": 2, "minimum": minimum, "total_submissions": None, "valid_responses": None,
+            "questions": [], "priorities": None,
+        }
         total, valid = counts["total"], counts["valid"]
         if total < minimum:
             return result
@@ -182,11 +228,7 @@ def report(path, token, school_id, period_id, minimum):
         if publishable(valid, total, minimum):
             result["valid_responses"] = valid
         registry = json.loads(window["registry_json"])
-        ratings = {str(code): code for code, _ in registry["rating_options"] if type(code) is int}
-        questions = {
-            q["id"]: {"id": q["id"], "prompt": q["prompt"], "valid_ratings": None, "mean": None}
-            for q in registry["questions"] if q["kind"] == "rating"
-        }
+        rating_values = {str(code): code for code, _ in registry["rating_options"] if type(code) is int}
         frequencies = defaultdict(dict)
         for row in db.execute(
             """SELECT a.question_id, a.value_json, count(*) AS frequency
@@ -195,15 +237,16 @@ def report(path, token, school_id, period_id, minimum):
                GROUP BY a.question_id, a.value_json""",
             (period_id,),
         ):
-            if row["question_id"] in questions and row["value_json"] in ratings:
-                frequencies[row["question_id"]][ratings[row["value_json"]]] = row["frequency"]
-        for question_id, question in questions.items():
-            distribution = frequencies[question_id]
-            count = sum(distribution.values())
-            if publishable(count, total, minimum) and (
-                valid == count or valid - count >= minimum
-            ):
-                question["valid_ratings"] = count
-                question["mean"] = round(sum(value * n for value, n in distribution.items()) / count, 2)
-        result["questions"] = list(questions.values())
+            frequencies[row["question_id"]][row["value_json"]] = row["frequency"]
+        for question in registry["questions"]:
+            counts_by_value = frequencies[question["id"]]
+            if question["kind"] == "rating":
+                ratings = Counter({rating_values[value]: n for value, n in counts_by_value.items()
+                                   if value in rating_values})
+                result["questions"].append({
+                    "id": question["id"], "prompt": question["prompt"],
+                    **rating_metrics(ratings, total, valid, minimum),
+                })
+            elif question["kind"] == "priorities":
+                result["priorities"] = priority_metrics(question, counts_by_value, total, valid, minimum)
         return result

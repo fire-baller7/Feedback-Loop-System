@@ -1,6 +1,8 @@
 import argparse
 import getpass
 import json
+import socket
+import time
 import sqlite3
 import sys
 from http.cookies import CookieError, SimpleCookie
@@ -156,11 +158,29 @@ class SurveyHandler(BaseHTTPRequestHandler):
             if error.field:
                 result["field"] = error.field
             self.send_json(error.status, result)
+            if error.status == 413:
+                self.finish_oversized_request()
         except sqlite3.Error:
             message = ("Dashboard storage is unavailable. Run init for this database and try again."
                        if self.path.startswith("/api/admin/")
                        else "Storage is unavailable. Retry the same submission.")
             self.send_json(503, {"code": "storage_unavailable", "message": message})
+
+    def finish_oversized_request(self):
+        # A TCP reset can discard the 413 on Windows when request bytes remain unread.
+        # Finish sending first, then discard a bounded amount without parsing the body.
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            remaining = MAX_BODY + 1
+            deadline = time.monotonic() + 0.25
+            while remaining and (time_left := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(time_left)
+                chunk = self.rfile.read1(remaining)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
 
     def do_GET(self):
         self.handle_request("GET")
@@ -187,7 +207,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init", help="Create the database and seed the demo survey")
     commands.add_parser("status", help="Print record counts from the local database")
-    commands.add_parser("seed-dashboard", help="Add two synthetic schools and dashboard results")
+    seed = commands.add_parser("seed-dashboard", help="Add two synthetic schools and dashboard results")
+    seed.add_argument("--rehearsal", action="store_true", help="Seed exactly 2,000 accepted submissions in a separate database")
     account = commands.add_parser("admin-user", help="Create or update an administrator's password and school access")
     account.add_argument("username")
     account.add_argument("--school", action="append", required=True, help="School ID, repeat to grant more than one")
@@ -215,7 +236,7 @@ def main():
         elif args.command == "status":
             print(json.dumps(survey.counts(args.db), indent=2))
         elif args.command == "seed-dashboard":
-            dashboard_demo.seed(args.db)
+            dashboard_demo.seed(args.db, rehearsal=args.rehearsal)
             print("Synthetic dashboard data ready for acacia-demo and baobab-demo.")
         elif args.command == "admin-user":
             if not sys.stdin.isatty():

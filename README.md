@@ -35,30 +35,47 @@ The automated tests use temporary databases. They verify that invalid payloads s
 
 ## Phase 2A administrator dashboard
 
-From the same project folder, run these commands in PowerShell. Use a separate database for the dashboard demo so the synthetic data stays separate from your Phase 1 submissions. Each `admin-user` command prompts twice for a password of 15 to 128 characters.
+Run these commands in PowerShell. If a previous server is running on port 8001, stop it with **Ctrl+C** in its terminal so the dashboard uses the updated code. This example uses a separate synthetic preview database. Each `admin-user` command prompts twice for a password of 15 to 128 characters.
 
 ```powershell
+Set-Location 'C:\Users\PC\Documents\Feedback Loop System'
 py -m unittest discover -v
-py app.py --db demo-data/dashboard.sqlite3 init
-py app.py --db demo-data/dashboard.sqlite3 seed-dashboard
-py app.py --db demo-data/dashboard.sqlite3 admin-user demo-admin --school acacia-demo --school baobab-demo
-py app.py --db demo-data/dashboard.sqlite3 admin-user acacia-admin --school acacia-demo
-py app.py --db demo-data/dashboard.sqlite3 serve --port 8001
+$demoDb = 'demo-data/dashboard-preview.sqlite3'
+py app.py --db $demoDb init
+py app.py --db $demoDb seed-dashboard
+py app.py --db $demoDb admin-user demo-admin --school acacia-demo --school baobab-demo
+py app.py --db $demoDb admin-user acacia-admin --school acacia-demo
+py app.py --db $demoDb serve --port 8001
 ```
 
 1. Open [http://127.0.0.1:8001/admin](http://127.0.0.1:8001/admin) in Edge or Chrome and sign in as **demo-admin** with the password you chose.
-2. Select **Acacia Demonstration School**. Expect **30 total submissions** and **20 submissions with valid answers**. Q01 displays **4.00 / 5** from **20 valid ratings**. Q02 is hidden because only eight respondents gave numeric ratings.
+2. Select **Acacia Demonstration School**. Expect **30 total submissions** and **20 submissions with valid answers**. Q01 shows **50% neutral**, **50% favourable**, and a **4.00 / 5** average. Q02 is hidden because only eight respondents gave numeric ratings. In a fresh preview, the common priorities are **Learning materials** (20 of 20 Q17 respondents) and **Meals** (10 of 20).
 3. Select **Baobab Demonstration School**. The period falls below the minimum of 10, so the dashboard hides all counts and charts.
 4. Sign out and sign in as **acacia-admin**. The school selector lists only Acacia. The automated tests also verify that a direct report request for an unassigned school returns `404`.
 5. Narrow the browser window to check that the filters, summary cards and rating charts stack. Sign out to return to the login screen. Press **Ctrl+C** in PowerShell to stop the server.
 
+To reset a password, rerun its `admin-user` command with the same database and school grants. To run the two-school, **2,000-submission rehearsal**, change `$demoDb` to `'demo-data/dashboard-rehearsal.sqlite3'` and add `--rehearsal` to the `seed-dashboard` command. Acacia has 1,994 submissions, including 1,334 with valid answers. Baobab has six. The rehearsal repeats and shuffles 30 synthetic response profiles with seed `20261120`. It includes skipped answers, explicit rating missing reasons and exclusive Q17 selections. Rerunning the seed command for the same fixture preserves the existing batch.
+
 ### Dashboard settings
 
-- Each report covers one school and one survey period. Total submissions counts accepted records. A submission counts as valid when at least one numeric rating or a recorded priority selection is present. Question means use only numeric ratings.
-- The default privacy minimum is 10. Set a different value with `serve --privacy-minimum 12`. The API withholds small periods and hides counts or ratings when publishing them could reveal a nonempty group below the minimum by subtraction. Keep the threshold stable when comparing reports. Open-period reports reflect accepted submissions as they arrive.
-- For the existing Phase 1 database, run `py app.py init` once to add the administrator tables, then `py app.py admin-user juniper-admin --school juniper-ridge-demo` and `py app.py serve`. Open [http://127.0.0.1:8000/admin](http://127.0.0.1:8000/admin). The same privacy minimum applies to existing submissions.
+- Each report covers one school and one survey period. Total submissions counts accepted records. A submission counts as valid when at least one numeric rating or a nonempty Q17 selection is present. Rating shares and averages use numeric ratings only. Item completeness uses all accepted submissions as the denominator. The app has no verified eligible-student count for calculating a participation rate.
+- Q17 shares use the number of respondents with a nonempty valid Q17 selection, counting each respondent once in the denominator. “None” and “Not sure” count towards that denominator. Skips are excluded. A respondent can select up to three areas, so the percentages can add up to more than 100%.
+- The default privacy minimum is 10. Set a different value with `serve --privacy-minimum 12`. The API withholds small periods, checks complementary counts against the minimum and hides the entire rating distribution if showing part of it could expose a small group. It also withholds an exact mean if it could reveal a rare individual rating inside a larger rating category.
 - Repeat `--school` to grant multiple schools. Running `admin-user` again for an existing username replaces its school grants and password and expires all of its sessions.
-- The application binds to `127.0.0.1` for local use. Login uses salted password hashes, server-side sessions with an eight-hour expiry, and a sign-in attempt limit. Use the printed address so browser requests and the login cookie use the same origin.
+- The application binds to `127.0.0.1` for local synthetic use. Login uses salted password hashes, server-side sessions with an eight-hour expiry, and a process-wide sign-in attempt limit. Use the printed address so browser requests and the login cookie use the same origin.
+
+### Security limitations
+
+- This demo uses HTTP on loopback and relies on the laptop's file permissions to protect SQLite. Anyone with sufficient local access to the database can read stored answers or modify school grants. The web app has no MFA or administrator audit trail, and restarting the server resets its in-memory sign-in limiter.
+- Suppression applies to each report response. Comparing snapshots from an open period, or reports produced with different thresholds, can reveal changes. Real data would require a reviewed release process and controls for comparing snapshots.
+
+### Dashboard files
+
+- `admin.py` handles credentials, sessions, school grants, aggregation and privacy rules.
+- `dashboard_demo.py` creates the reproducible synthetic preview and rehearsal.
+- `test_admin.py` tests authentication, school isolation, calculations, suppression and the rehearsal.
+- `web/admin.html`, `web/admin.css` and `web/admin.js` provide the page structure, responsive styling and dashboard interactions.
+- `app.py` serves the dashboard and provides the admin commands. `schema.sql` defines the administrator, grant and session tables alongside the survey tables.
 
 ## Local settings
 

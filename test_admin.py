@@ -1,4 +1,5 @@
 import json
+import secrets
 import unittest
 import uuid
 from contextlib import closing
@@ -17,7 +18,7 @@ from questionnaire import ASSENT_VERSION, VERSION
 
 
 ACACIA, BAOBAB = [school[0] for school in dashboard_demo.DEMO_SCHOOLS]
-PASSWORD = "synthetic-green-pencil"
+PASSWORD = secrets.token_urlsafe(24)
 
 
 class AdministratorDashboardTests(unittest.TestCase):
@@ -142,24 +143,41 @@ class AdministratorDashboardTests(unittest.TestCase):
         dashboard_demo.seed(self.path)
         status, data = self.report(self.sign_in())
         self.assertEqual(status, 200)
+        self.assertEqual(data["version"], 2)
         self.assertEqual((data["minimum"], data["total_submissions"], data["valid_responses"]), (10, 30, 20))
         questions = {question["id"]: question for question in data["questions"]}
         self.assertEqual(list(questions), [f"Q{number:02}" for number in range(1, 17)])
         self.assertEqual((questions["Q01"]["valid_ratings"], questions["Q01"]["mean"]), (20, 4.0))
+        self.assertEqual(questions["Q01"]["completeness"], 66.7)
+        self.assertEqual(questions["Q01"]["distribution"], [
+            {"label": "Unfavourable", "count": 0, "percent": 0.0},
+            {"label": "Neutral", "count": 10, "percent": 50.0},
+            {"label": "Favourable", "count": 10, "percent": 50.0},
+        ])
         self.assertEqual((questions["Q02"]["valid_ratings"], questions["Q02"]["mean"]), (None, None))
-        self.assertEqual((questions["Q03"]["valid_ratings"], questions["Q03"]["mean"]), (20, 3.95))
+        self.assertIsNone(questions["Q02"]["distribution"])
+        self.assertEqual((questions["Q03"]["valid_ratings"], questions["Q03"]["mean"]), (20, None))
+        self.assertIsNone(questions["Q03"]["distribution"])
+        self.assertIsNone(questions["Q04"]["mean"])
+        self.assertEqual(questions["Q04"]["distribution"][2]["percent"], 100.0)
+        self.assertEqual(data["priorities"], {"respondents": 20, "options": [
+            {"label": "Learning materials", "count": 20, "percent": 100.0},
+            {"label": "Meals", "count": 10, "percent": 50.0},
+        ]})
 
     def test_whole_period_suppression_and_configurable_threshold(self):
         admin.configure_account(self.path, "baobab-admin", PASSWORD, [BAOBAB])
         cookie = self.sign_in("baobab-admin")
         self.assertEqual(self.report(cookie, BAOBAB), (200, {
-            "minimum": 10, "total_submissions": None, "valid_responses": None, "questions": [],
+            "version": 2, "minimum": 10, "total_submissions": None, "valid_responses": None,
+            "questions": [], "priorities": None,
         }))
         self.server.privacy_minimum = 6
         status, data = self.report(cookie, BAOBAB)
         self.assertEqual(status, 200)
         self.assertEqual((data["total_submissions"], data["valid_responses"]), (6, 6))
-        self.assertEqual((data["questions"][0]["valid_ratings"], data["questions"][0]["mean"]), (6, 4.0))
+        self.assertEqual((data["questions"][0]["valid_ratings"], data["questions"][0]["mean"]), (6, None))
+        self.assertIsNone(data["questions"][0]["distribution"])
 
     def test_complementary_suppression_and_priority_only_answers(self):
         admin.configure_account(self.path, "juniper-admin", PASSWORD, [survey.SCHOOL_ID])
@@ -181,6 +199,59 @@ class AdministratorDashboardTests(unittest.TestCase):
             survey.submit(self.path, survey.issue_invitation(self.path), str(uuid.uuid4()), {**payload, "answers": {}})
         _, data = self.report(cookie, survey.SCHOOL_ID, survey.WINDOW_ID)
         self.assertEqual((data["total_submissions"], data["valid_responses"]), (30, 20))
+
+    def test_priority_denominator_includes_exclusive_choices_and_excludes_skips(self):
+        admin.configure_account(self.path, "juniper-admin", PASSWORD, [survey.SCHOOL_ID])
+        cookie = self.sign_in("juniper-admin")
+        for index in range(40):
+            choices = ["learning_materials", "meals"] if index < 10 else ["learning_materials"]
+            if 20 <= index < 30:
+                choices = ["none"] if index % 2 else ["not_sure"]
+            if index >= 30:
+                choices = []
+            payload = {
+                "version": VERSION, "assent_version": ASSENT_VERSION, "assent": True,
+                "answers": {"Q17": choices},
+            }
+            survey.submit(self.path, survey.issue_invitation(self.path), str(uuid.uuid4()), payload)
+        _, data = self.report(cookie, survey.SCHOOL_ID, survey.WINDOW_ID)
+        self.assertEqual(data["valid_responses"], 30)
+        self.assertEqual(data["priorities"], {"respondents": 30, "options": [
+            {"label": "Learning materials", "count": 20, "percent": 66.7},
+            {"label": "Meals", "count": 10, "percent": 33.3},
+        ]})
+        self.assertTrue(all(item["valid_ratings"] is None for item in data["questions"]))
+
+    def test_rating_bins_and_priority_complements_at_threshold(self):
+        from collections import Counter
+
+        for n in (9, 10, 11):
+            with self.subTest(size=n):
+                metrics = admin.rating_metrics(Counter({1: 20, 5: n}), 30 + n, 20 + n, 10)
+                self.assertEqual(metrics["valid_ratings"], 20 + n)
+                self.assertEqual(metrics["distribution"] is None, n < 10)
+                self.assertEqual(metrics["mean"] is None, n < 10)
+                question = {"exclusive": ["none"], "options": [("meals", "Meals"), ("none", "None")]}
+                priorities = admin.priority_metrics(question, {'["meals"]': 20, '["none"]': n}, 20 + n, 20 + n, 10)
+                self.assertEqual(len(priorities["options"]), int(n >= 10))
+
+    def test_rehearsal_seeds_exactly_two_thousand_and_keeps_scopes_separate(self):
+        path = self.path.with_name("rehearsal.sqlite3")
+        survey.initialize(path)
+        dashboard_demo.seed(path, rehearsal=True)
+        dashboard_demo.seed(path, rehearsal=True)
+        counts = survey.counts(path)
+        self.assertEqual((counts["submissions"], counts["consumed_invitations"]), (2000, 2000))
+        admin.configure_account(path, "acacia-admin", PASSWORD, [ACACIA])
+        session = admin.login(path, {"username": "acacia-admin", "password": PASSWORD}, "")
+        data = admin.report(path, session, ACACIA, f"{ACACIA}-pilot", 10)
+        self.assertEqual((data["total_submissions"], data["valid_responses"]), (1994, 1334))
+        with self.assertRaises(survey.SurveyError) as forbidden:
+            admin.report(path, session, BAOBAB, f"{BAOBAB}-pilot", 10)
+        self.assertEqual(forbidden.exception.status, 404)
+        with self.assertRaises(ValueError):
+            dashboard_demo.seed(self.path, rehearsal=True)
+        self.assertEqual(survey.counts(self.path)["submissions"], 36)
 
 
 if __name__ == "__main__":

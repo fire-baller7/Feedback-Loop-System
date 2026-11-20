@@ -5,8 +5,10 @@ const schoolSelect = byId("school");
 const periodSelect = byId("period");
 const report = byId("report");
 const questions = byId("questions");
+const priorityOptions = byId("priority-options");
 const statusLine = byId("status");
 const countFormat = new Intl.NumberFormat("en-KE");
+const percentFormat = new Intl.NumberFormat("en-KE", { style: "percent", maximumFractionDigits: 1 });
 let schools = [];
 let reportRequest;
 
@@ -35,6 +37,8 @@ async function request(path, options) {
 function clearReport() {
   report.hidden = true;
   questions.replaceChildren();
+  priorityOptions.replaceChildren();
+  byId("priority-summary").textContent = "";
   byId("total-submissions").textContent = "";
   byId("valid-responses").textContent = "";
   byId("privacy-note").textContent = "";
@@ -60,32 +64,49 @@ function element(tag, text, className) {
   return node;
 }
 
-function questionRow({ id, prompt, valid_ratings: valid, mean }) {
+function chartRow({ label, count, percent }, tone) {
+  const row = element("li", "", "metric");
+  const labels = element("div", "", "rating-labels");
+  const share = percentFormat.format(percent / 100);
+  labels.append(element("span", label), element("span", `${countFormat.format(count)} · ${share}`));
+  const bar = document.createElement("meter");
+  bar.max = 100;
+  bar.value = percent;
+  bar.className = tone;
+  bar.setAttribute("aria-hidden", "true");
+  row.append(labels, bar);
+  return row;
+}
+
+function questionRow({ id, prompt, valid_ratings: valid, completeness, mean, distribution }) {
   const row = element("li", "", "question");
   const title = element("h3", "");
   title.append(element("span", id, "question-id"), document.createTextNode(prompt));
   row.append(title);
-  if (mean === null) {
+  if (valid === null) {
     row.append(element("p", "Hidden for privacy", "suppressed"));
     return row;
   }
   const measure = element("div", "");
-  const labels = element("div", "", "rating-labels");
-  labels.append(
-    element("span", `${mean.toFixed(2)} / 5`, "mean"),
-    element("span", `${countFormat.format(valid)} valid ratings`, "rating-count"),
-  );
-  const bar = document.createElement("meter");
-  bar.min = 1;
-  bar.max = 5;
-  bar.value = mean;
-  bar.setAttribute("aria-label", `Average rating for ${id}`);
-  measure.append(labels, bar);
+  const details = [`${countFormat.format(valid)} valid ratings`, `${percentFormat.format(completeness / 100)} of submissions`];
+  if (mean !== null) details.push(`Average ${mean.toFixed(2)} / 5`);
+  measure.append(element("p", details.join(" · "), "rating-count"));
+  if (distribution) {
+    const list = element("ul", "", "metric-list");
+    list.setAttribute("role", "list");
+    list.append(...distribution.map((metric) => chartRow(metric, metric.label.toLowerCase())));
+    measure.append(list);
+  } else {
+    measure.append(element("p", "Rating breakdown hidden for privacy.", "suppressed"));
+  }
   row.append(measure);
   return row;
 }
 
 function renderReport(data) {
+  if (data.version !== 2) {
+    throw new Error("The dashboard is connected to an older server. Restart the Python server, then reload this page.");
+  }
   const tooSmall = data.total_submissions === null;
   byId("privacy-note").textContent = tooSmall
     ? `Results are hidden. A survey period needs at least ${data.minimum} submissions to display results.`
@@ -96,9 +117,18 @@ function renderReport(data) {
     valid.textContent = data.valid_responses === null ? "Hidden for privacy" : countFormat.format(data.valid_responses);
     valid.classList.toggle("suppressed", data.valid_responses === null);
     questions.replaceChildren(...data.questions.map(questionRow));
+    const priorities = data.priorities;
+    if (priorities?.options.length) {
+      byId("priority-summary").textContent =
+        `Share of ${countFormat.format(priorities.respondents)} respondents who answered Q17. Students could choose up to three areas.`;
+      priorityOptions.replaceChildren(...priorities.options.map((option) => chartRow(option, "priority")));
+    } else {
+      byId("priority-summary").textContent = "No improvement priorities can be displayed for this period.";
+    }
   }
   byId("summary").hidden = tooSmall;
   byId("ratings").hidden = !data.questions.length;
+  byId("priorities").hidden = tooSmall;
   report.hidden = false;
 }
 

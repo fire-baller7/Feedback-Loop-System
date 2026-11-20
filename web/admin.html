@@ -43,7 +43,7 @@
         </div>
       </section>
 
-      <div id="report" aria-busy="false" hidden>
+      <div id="report" hidden>
         <p id="privacy-note" class="privacy"></p>
         <dl id="summary" class="summary" hidden>
           <div class="panel">
@@ -58,10 +58,17 @@
             </dd>
           </div>
         </dl>
+        <section id="priorities" class="panel report-section" aria-labelledby="priorities-title" hidden>
+          <div class="section-header">
+            <h2 id="priorities-title">Common improvement priorities</h2>
+            <p id="priority-summary"></p>
+          </div>
+          <ul id="priority-options" class="metric-list priority-options" role="list"></ul>
+        </section>
         <section id="ratings" class="panel ratings" aria-labelledby="ratings-title" hidden>
-          <div class="ratings-header">
+          <div class="section-header">
             <h2 id="ratings-title">Question ratings</h2>
-            <p>Averages use numeric ratings from 1 to 5. Skipped answers and non-rating options are excluded.</p>
+            <p>Ratings 1–2 are unfavourable, 3 is neutral, and 4–5 are favourable. Shares use numeric ratings only.</p>
           </div>
           <ol id="questions" role="list"></ol>
         </section>
