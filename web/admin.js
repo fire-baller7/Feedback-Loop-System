@@ -4,13 +4,17 @@ const signOut = byId("sign-out");
 const schoolSelect = byId("school");
 const periodSelect = byId("period");
 const report = byId("report");
+const reportNav = byId("report-nav");
 const questions = byId("questions");
 const priorityOptions = byId("priority-options");
 const statusLine = byId("status");
 const countFormat = new Intl.NumberFormat("en-KE");
 const percentFormat = new Intl.NumberFormat("en-KE", { style: "percent", maximumFractionDigits: 1 });
+const dateFormat = new Intl.DateTimeFormat("en-KE", { dateStyle: "medium", timeZone: "Africa/Nairobi" });
+const timeFormat = new Intl.DateTimeFormat("en-KE", { dateStyle: "medium", timeStyle: "short", timeZone: "Africa/Nairobi" });
 let schools = [];
 let reportRequest;
+let pageRevision = 0;
 
 function status(message = "", isError = false) {
   statusLine.textContent = message;
@@ -21,7 +25,7 @@ async function request(path, options) {
   let response;
   let data;
   try {
-    response = await fetch(`/api/admin/${path}`, options);
+    response = await fetch(`/api/admin/${path}`, { mode: "same-origin", signal: AbortSignal.timeout(60000), ...options });
     data = await response.json();
   } catch {
     throw new Error("The dashboard could not connect. Check that the local server is running.");
@@ -36,6 +40,7 @@ async function request(path, options) {
 
 function clearReport() {
   report.hidden = true;
+  reportNav.hidden = true;
   questions.replaceChildren();
   priorityOptions.replaceChildren();
   byId("priority-summary").textContent = "";
@@ -107,13 +112,14 @@ function questionRow({ id, prompt, valid_ratings: valid, completeness, mean, dis
 }
 
 function renderReport(data) {
-  if (data.version !== 2) {
-    throw new Error("The dashboard is connected to an older server. Restart the Python server, then reload this page.");
+  if (data.version !== 3) {
+    throw new Error("The dashboard page and server versions differ. Restart the Python server, then reload this page.");
   }
   const tooSmall = data.total_submissions === null;
-  byId("privacy-note").textContent = tooSmall
-    ? `Results are hidden. A survey period needs at least ${data.minimum} submissions to display results.`
-    : `Privacy minimum: ${data.minimum}. Counts and ratings are hidden if displaying them would reveal a group below this minimum.`;
+  let privacyMessage = `Privacy minimum: ${data.minimum}. Counts and ratings are hidden if displaying them would reveal a group below this minimum.`;
+  if (!data.closed) privacyMessage = "Results are released after the survey period closes.";
+  else if (tooSmall) privacyMessage = `Results are hidden. A survey period needs at least ${data.minimum} submissions to display results.`;
+  byId("privacy-note").textContent = privacyMessage;
   if (!tooSmall) {
     byId("total-submissions").textContent = countFormat.format(data.total_submissions);
     const valid = byId("valid-responses");
@@ -133,6 +139,14 @@ function renderReport(data) {
   byId("ratings").hidden = !data.questions.length;
   byId("priorities").hidden = tooSmall;
   report.hidden = false;
+  updateReportNavigation();
+}
+
+function updateReportNavigation() {
+  for (const link of reportNav.querySelectorAll("a")) {
+    link.hidden = byId(link.hash.slice(1)).hidden;
+  }
+  reportNav.hidden = report.hidden;
 }
 
 const workflowStates = { agreed: "Agreed", in_progress: "In progress", completed: "Completed", verified: "Verified" };
@@ -171,26 +185,116 @@ function postWorkflow(query, payload) {
   });
 }
 
-function workflowForm(query, label, payload, fields = []) {
+const reviewPrompts = {
+  approve: ["Approve this report?", "This approves the current report version. Staff can then create an action from its finding."],
+  verify: ["Verify this action?", "Confirm that you reviewed the completion evidence for this action."],
+  approve_update: ["Approve this student update?", "Staff will be able to copy this revision for sharing with students."],
+};
+const savedMessages = {
+  draft: "Report draft saved. A reviewer can now open it.",
+  draft_claude: "Generated draft saved for review.",
+  approve: "Report approved.",
+  create_action: "Action created.",
+  change_action: "Action update saved.",
+  verify: "Action verified.",
+  draft_update: "Student update draft saved for review.",
+  edit_update: "Student update changes saved for review.",
+  approve_update: "Student update approved for sharing.",
+};
+
+function workflowForm(query, label, payload, fields = [], alternate = null) {
   const form = element("form", "", "workflow-form");
   const button = element("button", label);
   form.method = "post";
-  form.append(...fields, button);
+  const actions = element("div", "", "actions");
+  actions.append(button);
+  const buttons = [button];
+  const progress = element("p", "", "notice workflow-feedback");
+  progress.setAttribute("role", "status");
+  progress.setAttribute("aria-atomic", "true");
+  if (alternate) {
+    buttons.push(element("button", alternate.label, "secondary"));
+    actions.append(buttons[1]);
+  }
+  form.append(...fields, actions, progress);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    button.disabled = true;
+    const generating = alternate && event.submitter === buttons[1];
+    const operation = generating ? "draft_claude" : payload.operation;
+    const outcome = payload.state === "verified" ? "verify" : operation;
+    const prompt = reviewPrompts[outcome];
+    if (prompt && !await confirmChange(...prompt, label)) return;
+    if (!button.isConnected || query !== reportQuery()) return;
+    buttons.forEach((control) => { control.disabled = true; });
+    progress.classList.remove("error");
+    progress.textContent = generating ? "Generating draft…" : "Saving changes…";
     try {
-      await postWorkflow(query, { ...payload, ...Object.fromEntries(new FormData(form)) });
-      if (query === reportQuery() && button.isConnected) await loadReport();
+      const saved = await postWorkflow(query, { ...payload, ...Object.fromEntries(new FormData(form)), operation });
+      if (query === reportQuery() && button.isConnected && await loadReport()) {
+        if (query !== reportQuery()) return;
+        status(savedMessages[outcome]);
+        const entry = byId(`report-version-${payload.report_id || saved.id}`);
+        let heading = "h3";
+        if (["create_action", "change_action", "verify"].includes(outcome)) heading = ".action-detail h4";
+        if (["draft_update", "edit_update", "approve_update"].includes(outcome)) heading = ".student-update h4";
+        const target = entry?.querySelector(heading) || byId("workflow-title");
+        target.tabIndex = -1;
+        target.focus();
+      }
     } catch (error) {
       if (!button.isConnected || query !== reportQuery()) return;
       if (error.status === 401) showLogin("Your session has ended. Sign in again.");
-      else status(error.message, true);
+      else {
+        progress.classList.add("error");
+        progress.textContent = error.message;
+      }
     } finally {
-      button.disabled = false;
+      buttons.forEach((control) => { control.disabled = false; });
     }
   });
   return form;
+}
+
+function renderGeneratedDraft(generated) {
+  const section = element("section", "", "generated-draft");
+  const { draft } = generated;
+  const saved = new Map(generated.evidence.map((metric) => [metric.id, metric]));
+  const label = generated.mode === "demo" ? "Claude demo draft · No API call" : "Claude-generated draft";
+  section.append(element("h4", label));
+  function references(parent, refs) {
+    if (!refs.length) return;
+    const list = element("ul", "", "rating-count");
+    for (const id of refs) {
+      const metric = saved.get(id);
+      list.append(element("li",
+        `${id} · ${metric.category} · ${metric.numerator} of ${metric.denominator} valid ratings (${metric.display_value})`));
+    }
+    parent.append(list);
+  }
+  section.append(element("p", draft.summary.text));
+  references(section, draft.summary.evidence_refs);
+  const readable = (value) => value.replaceAll("_", " ");
+  const groups = [
+    ["Strengths", draft.strengths, (item) => item.title],
+    ["Themes", draft.themes, (item) => `${readable(item.theme_id)} · ${item.description} (${item.importance}, ${item.confidence})`],
+    ["Proposed actions", draft.priorities, (item) =>
+      `${item.action} ${item.reason} Owner role: ${readable(item.owner_role)}. Horizon: ${readable(item.timeframe_id)}. Success measure: ${item.success_measure}`],
+  ];
+  for (const [heading, items, format] of groups) {
+    if (!items.length) continue;
+    section.append(element("h5", heading));
+    for (const item of items) {
+      section.append(element("p", format(item)));
+      references(section, item.evidence_refs);
+    }
+  }
+  section.append(element("h5", "Limitations"));
+  const limitations = element("ul", "");
+  limitations.append(...draft.limitations.map((text) => element("li", text)));
+  section.append(limitations, element("p",
+    "Check the wording and evidence before approval. Use the school’s separate support route for individual concerns.",
+    "rating-count"));
+  return section;
 }
 
 function renderWorkflow(data, query) {
@@ -202,28 +306,34 @@ function renderWorkflow(data, query) {
     : "Report approval and actions are available after the survey period closes.";
   content.replaceChildren();
   byId("workflow").hidden = false;
+  updateReportNavigation();
   if (!data.closed) return;
   if (staff && data.findings.length) {
     const choices = data.findings.map(({ id, prompt }) => [id, `${id} · ${prompt}`]);
+    const claudeLabel = { demo: "Draft with Claude (demo)", anthropic: "Draft with Claude" }[data.claude_mode];
     content.append(workflowForm(query, "Draft report", { operation: "draft" }, [
       workflowSelect("finding_id", "Finding to include", choices),
-    ]));
+    ], claudeLabel ? { label: claudeLabel } : null));
   } else if (!data.reports.length) {
-    content.append(element("p", "No report versions are available for this period."));
+    const message = staff ? "No findings meet the privacy rules for drafting a report in this period."
+      : "No drafts are available yet. A staff member can draft a report from a publishable finding.";
+    content.append(element("p", message, "notice"));
   }
   for (const version of data.reports) {
     const { finding, action } = version;
     const entry = element("article", "", "workflow-entry");
+    entry.id = `report-version-${version.id}`;
     const approval = version.approved_by ? `Approved by ${version.approved_by}` : "Draft awaiting approval";
     entry.append(
       element("h3", `${finding.id} · ${finding.prompt}`),
-      element("p", `${approval} · Version ${version.id}`, "rating-count"),
-      element("p", `${finding.valid_ratings} valid ratings`, "rating-count"),
+      element("p", approval, version.approved_by ? "badge" : "badge review"),
+      element("p", `${countFormat.format(finding.valid_ratings)} valid ratings · Version ${version.id}`, "rating-count meta"),
     );
     const chart = element("ul", "", "metric-list");
     chart.setAttribute("role", "list");
     chart.append(...finding.distribution.map((metric) => chartRow(metric, metric.label.toLowerCase())));
     entry.append(chart);
+    if (version.generated) entry.append(renderGeneratedDraft(version.generated));
     if (!version.approved_by && !staff && version.drafted_by !== data.username) {
       entry.append(workflowForm(query, "Approve report", { operation: "approve", report_id: version.id }));
     }
@@ -245,30 +355,34 @@ function renderWorkflow(data, query) {
 
 function renderAction(entry, action, reportId, data, query) {
   const last = action.history.at(-1);
-  entry.append(
+  const section = element("section", "", "action-detail");
+  entry.append(section);
+  section.append(
+    element("h4", "Action"),
+    element("p", workflowStates[last.state], last.state === "completed" ? "badge review" : "badge"),
     element("p", action.agreed_action),
-    element("p", `${workflowStates[last.state]} · Owner ${action.owner} · Due ${action.due_date}`),
+    element("p", `Owner ${action.owner} · Due ${dateFormat.format(new Date(`${action.due_date}T00:00:00Z`))}`, "rating-count"),
   );
   const history = element("ol", "", "workflow-history");
   for (const event of action.history) {
-    const when = new Date(event.recorded_at * 1000).toLocaleString();
+    const when = timeFormat.format(new Date(event.recorded_at * 1000));
     const note = event.note ? ` — ${event.note}` : "";
     history.append(element("li", `${workflowStates[event.state]} · ${event.actor} · ${when}${note}`));
   }
-  entry.append(history);
+  section.append(history);
 
   const base = { operation: "change_action", report_id: reportId, action_id: action.id };
   if (data.role === "staff" && data.username === action.owner && ["agreed", "in_progress"].includes(last.state)) {
     const options = [["in_progress", "In progress"]];
     if (last.state === "in_progress") options.push(["completed", "Completed"]);
-    entry.append(workflowForm(query, "Save update", base, [
+    section.append(workflowForm(query, "Save update", base, [
       workflowSelect("state", "Update state", options),
       workflowText("note", "Progress note or completion evidence"),
     ]));
   }
   if (last.state === "completed" && data.role === "reviewer"
       && ![action.owner, action.created_by, last.actor].includes(data.username)) {
-    entry.append(workflowForm(query, "Verify action", { ...base, state: "verified" }, [
+    section.append(workflowForm(query, "Verify action", { ...base, state: "verified" }, [
       workflowText("note", "Verification note"),
     ]));
   }
@@ -352,9 +466,12 @@ function renderStudentUpdate(entry, action, reportId, data, query) {
     const preview = element("pre", update.preview, "student-update-preview");
     preview.tabIndex = -1;
     preview.setAttribute("aria-label", "Student update preview");
-    section.append(element("p", update.approved ? "Approved for student sharing" : "Draft awaiting review"), preview);
-    if (staff && update.approved) section.append(copyStudentUpdate(query, payload, preview));
-    if (!staff && !update.approved && update.edited_by !== data.username) {
+    const releaseStatus = update.approved ? "Approved for student sharing" : "Draft awaiting review";
+    const badge = update.approved ? "badge" : "badge review";
+    section.append(element("p", update.shareable ? releaseStatus : "Sharing blocked. Edit the wording and submit it for review.",
+      update.shareable ? badge : "notice error"), preview);
+    if (staff && update.approved && update.shareable) section.append(copyStudentUpdate(query, payload, preview));
+    if (!staff && update.shareable && !update.approved && update.edited_by !== data.username) {
       section.append(element("p", "Before approving this wording for students, check for names, raw comments, hidden figures and safeguarding details."));
       section.append(workflowForm(query, "Approve student update", { ...payload, operation: "approve_update" }));
     }
@@ -382,6 +499,7 @@ async function loadReport() {
       if (controller.signal.aborted) return;
       renderWorkflow(workflow, query);
       status();
+      return true;
     }
   } catch (error) {
     if (controller.signal.aborted) return;
@@ -398,7 +516,9 @@ function selectSchool() {
 }
 
 async function openDashboard() {
+  const revision = pageRevision;
   const data = await request("schools");
+  if (revision !== pageRevision) return;
   schools = data.schools;
   loginForm.hidden = true;
   signOut.hidden = false;
@@ -448,5 +568,19 @@ signOut.addEventListener("click", async () => {
 
 schoolSelect.addEventListener("change", selectSchool);
 periodSelect.addEventListener("change", loadReport);
+window.addEventListener("pagehide", () => {
+  pageRevision += 1;
+  reportRequest?.abort();
+  clearReport();
+  schoolSelect.replaceChildren();
+  periodSelect.replaceChildren();
+  schools = [];
+  byId("dashboard").hidden = true;
+  signOut.hidden = true;
+  byId("password").value = "";
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) openDashboard().catch((error) => showLogin(error.status === 401 ? "" : error.message, error.status !== 401));
+});
 status("Opening dashboard…");
 openDashboard().catch((error) => showLogin(error.status === 401 ? "" : error.message, error.status !== 401));

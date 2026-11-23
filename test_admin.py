@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 import admin
+import claude_draft
 import dashboard_demo
 import survey
 from app import HOST, SurveyServer
@@ -77,6 +78,77 @@ class AdministratorDashboardTests(unittest.TestCase):
     def workflow_account(self, username, school=ACACIA, role="reviewer"):
         admin.configure_account(self.path, username, PASSWORD, [school], role=role)
         return self.sign_in(username)
+
+    def test_demo_claude_draft_uses_frozen_evidence_and_requires_human_approval(self):
+        staff = self.sign_in()
+        reviewer = self.workflow_account("evidence-reviewer")
+        self.assertEqual(self.workflow(staff)[1]["claude_mode"], "demo")
+        self.assertEqual(self.workflow(reviewer)[1]["claude_mode"], "off")
+        with patch("claude_draft.anthropic_response") as provider:
+            status, result = self.workflow(staff, {"operation": "draft_claude", "finding_id": "Q01"})
+            provider.assert_not_called()
+        self.assertEqual(status, 200)
+        report_id = result["id"]
+        draft = self.workflow(reviewer)[1]["reports"][0]
+        self.assertEqual(draft["id"], report_id)
+        self.assertIsNone(draft["approved_by"])
+        generated = draft["generated"]
+        self.assertEqual((generated["mode"], generated["contract"]), ("demo", "feedback-report-v2"))
+        self.assertEqual(generated["draft"]["summary"]["evidence_refs"], ["M002"])
+        self.assertEqual([(m["numerator"], m["denominator"], m["display_value"]) for m in generated["evidence"]],
+                         [(0, 20, "0.0%"), (10, 20, "50.0%"), (10, 20, "50.0%")])
+        approve = {"operation": "approve", "report_id": report_id}
+        self.assertEqual(self.workflow(staff, approve)[0], 403)
+        self.assertEqual(self.workflow(reviewer, approve)[0], 200)
+        self.assertEqual(self.workflow(reviewer)[1]["reports"][0]["generated"], generated)
+        with closing(survey.connect(self.path)) as db:
+            run = db.execute("SELECT id, outcome, input_json FROM report_generation_runs").fetchone()
+            self.assertEqual((run["id"], run["outcome"]), (report_id, "accepted"))
+            for excluded in ("Acacia", "acacia-demo", "acacia-admin", "Q02", "comment", "safeguarding"):
+                self.assertNotIn(excluded, run["input_json"])
+
+    def test_claude_rejects_unauthorised_suppressed_and_mixed_periods_before_provider(self):
+        staff = self.sign_in()
+        reviewer = self.workflow_account("evidence-reviewer")
+        outsider = self.workflow_account("outside-staff", BAOBAB, role="staff")
+        draft = {"operation": "draft_claude", "finding_id": "Q01"}
+        with patch("claude_draft.generate") as generate:
+            self.assertEqual(self.workflow(None, draft)[0], 401)
+            self.assertEqual(self.workflow(reviewer, draft)[0], 403)
+            self.assertEqual(self.workflow(outsider, draft)[0], 404)
+            self.assertEqual(self.workflow(outsider, draft, school=BAOBAB)[0], 404)
+            self.assertEqual(self.workflow(staff, {**draft, "finding_id": "Q02"})[0], 404)
+            self.assertEqual(self.workflow(staff, {**draft, "comments": "Injected input"})[0], 422)
+            self.server.claude_settings = claude_draft.Settings("off")
+            self.assertEqual(self.workflow(staff, draft)[0], 403)
+            self.server.claude_settings = claude_draft.Settings()
+            with closing(survey.connect(self.path)) as db:
+                db.execute("""DELETE FROM synthetic_dashboard_submissions WHERE submission_id =
+                           (SELECT id FROM submissions WHERE window_id = ? LIMIT 1)""", (f"{ACACIA}-pilot",))
+            self.assertEqual(self.workflow(staff)[1]["claude_mode"], "off")
+            self.assertEqual(self.workflow(staff, draft)[0], 403)
+            self.assertEqual(self.workflow(staff, {**draft, "operation": "draft"})[0], 200)
+            generate.assert_not_called()
+
+    def test_failed_generation_preserves_manual_drafting_without_storing_failed_text(self):
+        staff = self.sign_in()
+        self.server.claude_settings = claude_draft.Settings("anthropic", "test-model", "test-key")
+        draft = {"operation": "draft_claude", "finding_id": "Q01"}
+
+        def invented(_settings, package, _retry):
+            response = json.loads(claude_draft.demo_response(package))
+            response["summary"]["evidence_refs"] = ["M999"]
+            return json.dumps(response)
+
+        with patch("claude_draft.anthropic_response", side_effect=invented) as provider:
+            status, result = self.workflow(staff, draft)
+            self.assertEqual((status, result["code"]), (502, "generation_failed"))
+            provider.assert_called_once()
+        self.assertEqual(self.workflow(staff)[1]["reports"], [])
+        with closing(survey.connect(self.path)) as db:
+            row = db.execute("SELECT outcome, report_id, input_json, draft_json FROM report_generation_runs").fetchone()
+            self.assertEqual(tuple(row), ("unknown_evidence", None, None, None))
+        self.assertEqual(self.workflow(staff, {**draft, "operation": "draft"})[0], 200)
 
     def test_approved_finding_tracks_one_action_to_independent_verification(self):
         staff = self.sign_in()
@@ -189,7 +261,10 @@ class AdministratorDashboardTests(unittest.TestCase):
         self.assertIsNone(current_update(staff))
         self.assertEqual(self.workflow(reviewer, draft)[0], 403)
         for bad in ({**draft, "next_update_date": "2027-02-30"},
-                    {**draft, "what_students_raised": " "}, {**draft, "raw_comment": notes[0]}):
+                    {**draft, "what_students_raised": " "}, {**draft, "raw_comment": notes[0]},
+                    {**draft, "what_students_raised": "Only 3 students raised the issue."},
+                    {**draft, "what_students_raised": "Two students raised the issue."},
+                    {**draft, "what_school_did": "Contact staff@example.test."}):
             self.assertEqual(self.workflow(staff, bad)[0], 422)
         self.assertIsNone(current_update(staff))
         self.assertEqual(self.workflow(staff, draft), (200, {"revision": 1}))
@@ -238,6 +313,12 @@ class AdministratorDashboardTests(unittest.TestCase):
             saved = db.execute("SELECT revision, approved_by FROM student_update_revisions WHERE action_id = ? ORDER BY revision",
                                (action["id"],))
             self.assertEqual([tuple(row) for row in saved], [(1, "acacia-reviewer"), (2, "acacia-reviewer")])
+            # An older approved revision might predate disclosure checks.
+            db.execute("""INSERT INTO student_update_revisions VALUES
+                           (?, 3, 'Only 3 students raised the issue.', 'The school reviewed the issue.',
+                            '2027-01-29', 'acacia-admin', 1, 'acacia-reviewer', 2)""", (action["id"],))
+        self.assertFalse(current_update(staff)["shareable"])
+        self.assertEqual(self.workflow(staff, {**copy, "revision": 3})[1]["code"], "unsafe_update_wording")
         self.server.privacy_minimum = 11
         self.assertEqual(self.workflow(staff)[1]["reports"], [])
         self.assertEqual(self.workflow(staff, {**copy, "revision": 2})[0], 404)
@@ -283,14 +364,65 @@ class AdministratorDashboardTests(unittest.TestCase):
         self.assertEqual(status, 200)
         for attribute in ("HttpOnly", "SameSite=Strict", "Secure", "Path=/api/admin"):
             self.assertIn(attribute, headers["Set-Cookie"])
+        self.assertNotIn("Domain=", headers["Set-Cookie"])
         self.assertEqual(headers["Cache-Control"], "no-store")
-        raw_token = headers["Set-Cookie"].split(";", 1)[0].partition("=")[2]
+        name, _, raw_token = headers["Set-Cookie"].split(";", 1)[0].partition("=")
+        self.assertEqual(name, f"{admin.COOKIE_NAME}_{self.server.server_port}")
         with closing(survey.connect(self.path)) as db:
+            credential = admin.browser_credential(raw_token, self.server.server_port)
             self.assertEqual(db.execute("SELECT token_hash FROM administrator_sessions").fetchone()[0],
-                             survey.digest(raw_token))
+                             survey.digest(credential))
             salt, verifier = db.execute("SELECT password_salt, password_hash FROM administrators").fetchone()
             self.assertEqual(len(salt), 16)
             self.assertEqual(verifier, admin.password_hash(PASSWORD, salt))
+
+    def test_admin_origin_and_port_bound_sessions(self):
+        cookie = self.sign_in()
+        endpoint = "/api/admin/schools"
+        status, _, headers = self.request("GET", endpoint, cookie=cookie,
+                                          headers={"Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(status, 200)
+        self.assertIsNone(headers["Access-Control-Allow-Origin"])
+        self.assertEqual(headers["Cross-Origin-Resource-Policy"], "same-origin")
+        self.assertIn("form-action 'self'", headers["Content-Security-Policy"])
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        self.assertNotIn("Python", headers["Server"])
+        for origin, site in (("http://127.0.0.1:65535", None), (None, "same-site"), (None, "cross-site")):
+            metadata = {"Sec-Fetch-Site": site} if site else {}
+            self.assertEqual(self.request("GET", endpoint, cookie=cookie, origin=origin, headers=metadata)[0], 403)
+        self.assertEqual(self.request("POST", "/api/admin/logout", cookie=cookie, origin=self.origin,
+                                      headers={"Sec-Fetch-Site": "same-site"})[0], 403)
+        self.assertEqual(self.request("GET", endpoint, cookie=f"{cookie}; {cookie}")[0], 401)
+        with SurveyServer(self.path, 0) as other:
+            worker = Thread(target=other.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            worker.start()
+            try:
+                relabeled = f"{admin.COOKIE_NAME}_{other.server_port}={cookie.partition('=')[2]}"
+                with closing(HTTPConnection(HOST, other.server_port, timeout=10)) as client:
+                    client.request("GET", endpoint, headers={"Cookie": relabeled})
+                    self.assertEqual(client.getresponse().status, 401)
+            finally:
+                other.shutdown()
+                worker.join()
+        self.assertEqual(self.request("GET", endpoint, cookie=cookie)[0], 200)
+        self.assertEqual(self.request("GET", endpoint, cookie=cookie,
+                                      headers={"Host": "unexpected.invalid"})[0], 400)
+        for path in ("/.env", "/app.py", "/demo-data/feedback.sqlite3", "/api/admin/export"):
+            self.assertEqual(self.request("GET", path, cookie=cookie)[0], 404)
+
+    def test_admin_errors_do_not_expose_internals_or_create_a_database(self):
+        cookie = self.sign_in()
+        with patch("admin.report", side_effect=RuntimeError("synthetic private diagnostic")):
+            self.assertEqual(self.report(cookie), (500, {
+                "code": "internal_error", "message": "The server could not complete this request.",
+            }))
+        missing_db = self.path.with_name("missing database.sqlite3")
+        with patch.object(self.server, "db_path", missing_db):
+            status, data = self.report(cookie)
+            self.assertEqual((status, data["code"]), (503, "storage_unavailable"))
+            self.assertNotIn(missing_db.name, data["message"])
+        self.assertFalse(missing_db.exists())
+        self.assertEqual(self.report(cookie)[0], 200)
 
     def test_school_grants_apply_to_school_list_and_every_report(self):
         cookie = self.sign_in()
@@ -301,6 +433,7 @@ class AdministratorDashboardTests(unittest.TestCase):
         denied = self.report(cookie, BAOBAB)
         self.assertEqual(denied[0], 404)
         self.assertEqual(denied, self.report(cookie, "missing-school"))
+        self.assertEqual(denied, self.report(cookie, "Quoted 'school'"))
         self.assertEqual(denied, self.report(cookie, ACACIA, f"{BAOBAB}-pilot"))
         admin.configure_account(self.path, "both-schools", PASSWORD, [ACACIA, BAOBAB])
         both = self.sign_in("both-schools")
@@ -323,6 +456,8 @@ class AdministratorDashboardTests(unittest.TestCase):
         with closing(survey.connect(self.path)) as db:
             db.execute("UPDATE administrator_sessions SET expires_at = 0")
         self.assertEqual(self.report(expired)[0], 401)
+        self.assertEqual(self.workflow(expired)[0], 401)
+        self.assertEqual(self.workflow(expired, {"operation": "draft", "finding_id": "Q01"})[0], 401)
         changed = self.sign_in()
         admin.configure_account(self.path, "acacia-admin", PASSWORD, [BAOBAB])
         self.assertEqual(self.report(changed)[0], 401)
@@ -341,7 +476,7 @@ class AdministratorDashboardTests(unittest.TestCase):
         dashboard_demo.seed(self.path)
         status, data = self.report(self.sign_in())
         self.assertEqual(status, 200)
-        self.assertEqual(data["version"], 2)
+        self.assertEqual(data["version"], 3)
         self.assertEqual((data["minimum"], data["total_submissions"], data["valid_responses"]), (10, 30, 20))
         questions = {question["id"]: question for question in data["questions"]}
         self.assertEqual(list(questions), [f"Q{number:02}" for number in range(1, 17)])
@@ -367,7 +502,7 @@ class AdministratorDashboardTests(unittest.TestCase):
         admin.configure_account(self.path, "baobab-admin", PASSWORD, [BAOBAB])
         cookie = self.sign_in("baobab-admin")
         self.assertEqual(self.report(cookie, BAOBAB), (200, {
-            "version": 2, "minimum": 10, "total_submissions": None, "valid_responses": None,
+            "version": 3, "minimum": 10, "closed": True, "total_submissions": None, "valid_responses": None,
             "questions": [], "priorities": None,
         }))
         self.server.privacy_minimum = 6
@@ -386,17 +521,20 @@ class AdministratorDashboardTests(unittest.TestCase):
                 answers["Q02"] = 3
             payload = {"version": VERSION, "assent_version": ASSENT_VERSION, "assent": True, "answers": answers}
             survey.submit(self.path, survey.issue_invitation(self.path), str(uuid.uuid4()), payload)
+        before = self.report(cookie, survey.SCHOOL_ID, survey.WINDOW_ID)[1]
+        self.assertEqual(before, {
+            "version": 3, "minimum": 10, "closed": False, "total_submissions": None,
+            "valid_responses": None, "questions": [], "priorities": None,
+        })
+        survey.submit(self.path, survey.issue_invitation(self.path), str(uuid.uuid4()), {**payload, "answers": {}})
+        self.assertEqual(self.report(cookie, survey.SCHOOL_ID, survey.WINDOW_ID), (200, before))
+        with closing(survey.connect(self.path)) as db:
+            db.execute("UPDATE survey_windows SET status = 'closed' WHERE id = ?", (survey.WINDOW_ID,))
         status, data = self.report(cookie, survey.SCHOOL_ID, survey.WINDOW_ID)
         self.assertEqual(status, 200)
-        self.assertEqual((data["total_submissions"], data["valid_responses"]), (21, None))
+        self.assertEqual((data["total_submissions"], data["valid_responses"]), (22, None))
         self.assertEqual((data["questions"][0]["valid_ratings"], data["questions"][0]["mean"]), (10, 4.0))
         self.assertEqual((data["questions"][1]["valid_ratings"], data["questions"][1]["mean"]), (None, None))
-
-        # With nine more skipped submissions the remainder reaches the threshold.
-        for _ in range(9):
-            survey.submit(self.path, survey.issue_invitation(self.path), str(uuid.uuid4()), {**payload, "answers": {}})
-        _, data = self.report(cookie, survey.SCHOOL_ID, survey.WINDOW_ID)
-        self.assertEqual((data["total_submissions"], data["valid_responses"]), (30, 20))
 
     def test_priority_denominator_includes_exclusive_choices_and_excludes_skips(self):
         admin.configure_account(self.path, "juniper-admin", PASSWORD, [survey.SCHOOL_ID])
@@ -412,6 +550,8 @@ class AdministratorDashboardTests(unittest.TestCase):
                 "answers": {"Q17": choices},
             }
             survey.submit(self.path, survey.issue_invitation(self.path), str(uuid.uuid4()), payload)
+        with closing(survey.connect(self.path)) as db:
+            db.execute("UPDATE survey_windows SET status = 'closed' WHERE id = ?", (survey.WINDOW_ID,))
         _, data = self.report(cookie, survey.SCHOOL_ID, survey.WINDOW_ID)
         self.assertEqual(data["valid_responses"], 30)
         self.assertEqual(data["priorities"], {"respondents": 30, "options": [

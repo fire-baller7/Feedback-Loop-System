@@ -1,11 +1,16 @@
 import json
+import re
 import time
+import unicodedata
 import uuid
 from contextlib import closing
 from datetime import date
 
 import admin
+import claude_draft
+import privacy
 import survey
+from questionnaire import REGISTRY, VERSION
 
 
 def unavailable():
@@ -76,34 +81,57 @@ def student_update_preview(update):
     return {
         **{key: update[key] for key in ("revision", "what_students_raised", "what_school_did", "next_update_date", "edited_by")},
         "approved": update["approved_by"] is not None,
+        "shareable": student_update_wording_is_shareable(update["what_students_raised"], update["what_school_did"]),
         "preview": student_update_text(update),
     }
 
 
-def period_closed(window):
-    return window["status"] == "closed" or window["closes_at"] <= int(time.time())
+def synthetic_period(db, window):
+    if (window["questionnaire_version"] != VERSION or window["registry_json"] != survey.canonical_json(REGISTRY)
+            or window["status"] != "closed"):
+        return False
+    return bool(db.execute(
+        """SELECT EXISTS(SELECT 1 FROM submissions WHERE window_id = ?)
+              AND NOT EXISTS (
+                  SELECT 1 FROM submissions s
+                  LEFT JOIN synthetic_dashboard_submissions d ON d.submission_id = s.id
+                  WHERE s.window_id = ? AND d.submission_id IS NULL
+              )""",
+        (window["id"], window["id"]),
+    ).fetchone()[0])
 
 
-def register(path, token, school, period, minimum):
+def register(path, token, school, period, minimum, *, claude_mode="demo"):
     with closing(survey.connect(path)) as db, db:
         db.execute("BEGIN")
         window, username, role = scope(db, token, school, period)
-        result = {"username": username, "role": role, "closed": period_closed(window),
-                  "findings": [], "owners": [], "reports": []}
+        result = {"username": username, "role": role, "closed": survey.period_closed(window),
+                  "findings": [], "owners": [], "reports": [], "claude_mode": "off"}
         if not result["closed"]:
             return result
         if role == "staff":
             result["findings"] = findings(db, window, minimum)
             if result["findings"]:
                 result["owners"] = staff_accounts(db, school)
+                if claude_mode != "off" and synthetic_period(db, window):
+                    result["claude_mode"] = claude_mode
         for row in db.execute(
-            """SELECT id, finding_json, drafted_by, drafted_at, approved_by, approved_at
-               FROM report_versions WHERE window_id = ? AND privacy_minimum >= ?
-               ORDER BY drafted_at DESC, rowid DESC""",
+            """SELECT r.id, r.finding_json, r.drafted_by, r.drafted_at, r.approved_by, r.approved_at,
+                      g.mode, g.contract, g.input_json, g.draft_json
+               FROM report_versions r LEFT JOIN report_generation_runs g ON g.report_id = r.id
+               WHERE r.window_id = ? AND r.privacy_minimum >= ?
+               ORDER BY r.drafted_at DESC, r.rowid DESC""",
             (period, minimum),
         ):
             report = dict(row)
             report["finding"] = json.loads(report.pop("finding_json"))
+            mode, contract = report.pop("mode"), report.pop("contract")
+            package, draft = report.pop("input_json"), report.pop("draft_json")
+            if draft is not None:
+                report["generated"] = {
+                    "mode": mode, "contract": contract, "evidence": json.loads(package)["evidence"],
+                    "draft": json.loads(draft),
+                }
             action = db.execute(
                 "SELECT id, agreed_action, owner, due_date, created_by FROM actions WHERE report_id = ?",
                 (row["id"],),
@@ -206,9 +234,22 @@ STUDENT_UPDATE_FIELDS = ("what_students_raised", "what_school_did", "next_update
 STUDENT_UPDATE_OPERATIONS = {"draft_update", "edit_update", "approve_update", "copy_update"}
 
 
+def student_update_wording_is_shareable(raised, did):
+    return not any(privacy.has_disclosure_markers(value) for value in (raised, did))
+
+
+def require_shareable_wording(raised, did):
+    if not student_update_wording_is_shareable(raised, did):
+        raise survey.SurveyError(
+            422, "unsafe_update_wording",
+            "Use qualitative wording without figures, links or contact details. Enter the date in its own field.",
+        )
+
+
 def save_student_update(db, action_id, current, payload, username):
     raised = " ".join(text(payload, "what_students_raised", 280).split())
     did = " ".join(text(payload, "what_school_did", 280).split())
+    require_shareable_wording(raised, did)
     next_date = text(payload, "next_update_date", 10)
     try:
         if date.fromisoformat(next_date).isoformat() != next_date:
@@ -269,12 +310,14 @@ def student_update(db, report, payload, username, role, operation):
     if operation == "copy_update":
         if current["approved_by"] is None:
             raise conflict("Approve the current student update before copying it.")
+        require_shareable_wording(current["what_students_raised"], current["what_school_did"])
         return {"text": student_update_text(current)}
 
     if username == current["edited_by"]:
         raise forbidden("A different reviewer assigned to this school must approve this revision.")
     if current["approved_by"] is not None:
         raise conflict("This revision is already approved.")
+    require_shareable_wording(current["what_students_raised"], current["what_school_did"])
     db.execute(
         "UPDATE student_update_revisions SET approved_by = ?, approved_at = ? WHERE action_id = ? AND revision = ?",
         (username, int(time.time()), action_id, revision),
@@ -282,11 +325,91 @@ def student_update(db, report, payload, username, role, operation):
     return {"revision": revision}
 
 
-def update(path, token, school, period, minimum, payload):
+def save_report(db, report_id, period, finding, minimum, username):
+    db.execute(
+        """INSERT INTO report_versions (id, window_id, finding_id, finding_json, privacy_minimum,
+                                        drafted_by, drafted_at) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (report_id, period, finding["id"], survey.canonical_json(finding), minimum, username, int(time.time())),
+    )
+
+
+def select_finding(db, window, minimum, finding_id):
+    finding = next((item for item in findings(db, window, minimum) if item["id"] == finding_id), None)
+    if finding is None:
+        raise unavailable()
+    return finding
+
+
+def generation_source(db, token, school, period, minimum, finding_id):
+    window, username, role = scope(db, token, school, period)
+    if role != "staff":
+        raise forbidden("Only school staff can generate a draft.")
+    if not synthetic_period(db, window):
+        raise forbidden("Generation requires a closed period containing only seeded synthetic submissions.")
+    return username, select_finding(db, window, minimum, finding_id)
+
+
+def generation_identifiers(db):
+    terms = []
+    for row in db.execute("SELECT id, label FROM schools"):
+        terms.extend((row["id"], row["label"], re.sub(r"\s+(?:demonstration\s+)?school$", "", row["label"], flags=re.I)))
+    terms.extend(row["username"] for row in db.execute("SELECT username FROM administrators"))
+    return {unicodedata.normalize("NFKC", term).casefold() for term in terms if len(term) >= 4}
+
+
+def record_generation(db, metadata, outcome, package=None, draft=None):
+    report_id = metadata[0] if outcome == "accepted" else None
+    db.execute(
+        """INSERT INTO report_generation_runs (id, window_id, requested_by, recorded_at, mode, model,
+                   contract, prompt_hash, outcome, report_id, input_json, draft_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (*metadata, outcome, report_id, survey.canonical_json(package) if package is not None else None,
+         survey.canonical_json(draft) if draft is not None else None),
+    )
+
+
+def generate_report(path, token, school, period, minimum, payload, settings):
+    if set(payload) != {"operation", "finding_id"}:
+        raise survey.SurveyError(422, "invalid_workflow", "Send only the finding for this draft.")
+    finding_id = text(payload, "finding_id", 64)
+    source_args = (token, school, period, minimum, finding_id)
+    run_id = str(uuid.uuid4())
+    with closing(survey.connect(path)) as db, db:
+        db.execute("BEGIN")
+        username, finding = generation_source(db, *source_args)
+        identifiers = generation_identifiers(db)
+    if settings.mode == "off":
+        raise forbidden("Claude drafting is disabled. Manual drafting is available.")
+    package = claude_draft.evidence_package(run_id, VERSION, finding)
+    metadata = (run_id, period, username, int(time.time()), settings.mode, settings.model,
+                claude_draft.CONTRACT, survey.digest(claude_draft.SYSTEM))
+    try:
+        # Keep network I/O outside database transactions.
+        draft = claude_draft.generate(settings, package, identifiers)
+    except claude_draft.GenerationError as error:
+        with closing(survey.connect(path)) as db:
+            record_generation(db, metadata, error.outcome)
+        message = ("Configure the Claude API key and model on the server, or use manual drafting."
+                   if error.outcome == "provider_not_configured"
+                   else "Claude could not produce a valid draft. You can still draft the report manually.")
+        raise survey.SurveyError(502, "generation_failed", message) from None
+    with closing(survey.connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if generation_source(db, *source_args) != (username, finding):
+            raise conflict("The report evidence changed during generation. Reload before trying again.")
+        save_report(db, run_id, period, finding, minimum, username)
+        record_generation(db, metadata, "accepted", package, draft)
+    return {"id": run_id}
+
+
+def update(path, token, school, period, minimum, payload, *, claude_settings=None):
+    if isinstance(payload, dict) and payload.get("operation") == "draft_claude":
+        return generate_report(path, token, school, period, minimum, payload,
+                               claude_settings or claude_draft.Settings())
     with closing(survey.connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         window, username, role = scope(db, token, school, period)
-        if not period_closed(window):
+        if not survey.period_closed(window):
             raise conflict("Close the survey period before using the action register.")
         if not isinstance(payload, dict):
             raise survey.SurveyError(422, "invalid_workflow", "Send an object with an operation.")
@@ -295,15 +418,9 @@ def update(path, token, school, period, minimum, payload):
             if role != "staff":
                 raise forbidden("Only school staff can draft a report.")
             finding_id = text(payload, "finding_id", 64)
-            finding = next((item for item in findings(db, window, minimum) if item["id"] == finding_id), None)
-            if finding is None:
-                raise unavailable()
+            finding = select_finding(db, window, minimum, finding_id)
             report_id = str(uuid.uuid4())
-            db.execute(
-                """INSERT INTO report_versions (id, window_id, finding_id, finding_json, privacy_minimum,
-                                                drafted_by, drafted_at) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (report_id, period, finding_id, survey.canonical_json(finding), minimum, username, int(time.time())),
-            )
+            save_report(db, report_id, period, finding, minimum, username)
             return {"id": report_id}
         report = report_version(db, text(payload, "report_id", 36), period, minimum)
         if operation == "approve":

@@ -56,6 +56,20 @@ class SubmissionWorkflowTests(unittest.TestCase):
         self.assertEqual((counts["submissions"], counts["answers"], counts["consumed_invitations"]),
                          (submissions, answers, consumed))
 
+    def test_database_preflight_detects_outdated_schema_and_foreign_key_violations(self):
+        survey.verify_database(self.path, integrity=True)
+        with closing(survey.connect(self.path)) as db:
+            db.execute("DROP INDEX submissions_by_window")
+        with self.assertRaisesRegex(ValueError, "schema is incomplete"):
+            survey.verify_database(self.path)
+        survey.initialize(self.path)
+        survey.verify_database(self.path, integrity=True)
+        self.assert_counts(0, 0, 0)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT INTO invitations VALUES ('synthetic-orphan', 'unknown-window', 1)")
+        with self.assertRaisesRegex(ValueError, "foreign-key violations"):
+            survey.verify_database(self.path, integrity=True)
+
     def test_invitation_loads_the_frozen_structured_questionnaire(self):
         survey.initialize(self.path)
         self.assertEqual(survey.counts(self.path), {
@@ -166,6 +180,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
                    "Content-Type": "application/json"}
         duplicate = b'{"answers":{"Q01":4,"Q01":5}}'
         self.assertEqual(self.request("POST", "/api/responses", duplicate, headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/responses", b'{"answers":{"Q01":NaN}}', headers)[0], 400)
         self.assertEqual(self.request("POST", "/api/responses", b" " * 8193, headers)[0], 413)
         self.assert_counts(0, 0, 0)
 
@@ -174,6 +189,23 @@ class SubmissionWorkflowTests(unittest.TestCase):
         with closing(survey.connect(self.path)) as db:
             reasons = {row[0] for row in db.execute("SELECT DISTINCT missing_reason FROM answers")}
             self.assertEqual(reasons, {"skipped"})
+        self.assert_counts(1, 17, 1)
+
+    def test_response_has_only_receipt_and_no_identifying_columns(self):
+        self.assertEqual(self.post({**self.payload, "student_name": "Synthetic name"})[0], 422)
+        status, result = self.post(self.payload)
+        self.assertEqual(status, 201)
+        self.assertEqual(set(result), {"receipt", "replayed"})
+        with closing(survey.connect(self.path)) as db:
+            for table, expected in (
+                ("invitations", {"token_hash", "window_id", "expires_at"}),
+                ("submissions", {"id", "window_id", "version_id", "assent_version", "submitted_at", "status"}),
+                ("answers", {"submission_id", "question_id", "value_json", "missing_reason"}),
+                ("redemptions", {"token_hash", "idempotency_key", "payload_hash", "submission_id"}),
+            ):
+                self.assertEqual({row["name"] for row in db.execute(f"PRAGMA table_info({table})")}, expected)
+            self.assertEqual(db.execute("SELECT token_hash FROM redemptions").fetchone()[0], survey.digest(self.token))
+        self.assertEqual(self.post(self.payload, key=str(uuid.uuid4()))[0], 409)
         self.assert_counts(1, 17, 1)
 
 

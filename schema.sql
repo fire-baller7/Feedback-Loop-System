@@ -93,6 +93,10 @@ CREATE TABLE IF NOT EXISTS administrator_sessions (
 CREATE INDEX IF NOT EXISTS administrator_sessions_by_user ON administrator_sessions (username);
 CREATE INDEX IF NOT EXISTS submissions_by_window ON submissions (window_id);
 
+CREATE TABLE IF NOT EXISTS synthetic_dashboard_submissions (
+    submission_id TEXT PRIMARY KEY REFERENCES submissions(id)
+);
+
 CREATE TABLE IF NOT EXISTS administrator_reviewers (
     username TEXT NOT NULL,
     school_id TEXT NOT NULL,
@@ -114,6 +118,31 @@ CREATE TABLE IF NOT EXISTS report_versions (
     CHECK (approved_by != drafted_by),
     UNIQUE (id, finding_id)
 );
+
+CREATE TABLE IF NOT EXISTS report_generation_runs (
+    id TEXT PRIMARY KEY,
+    window_id TEXT NOT NULL REFERENCES survey_windows(id),
+    requested_by TEXT NOT NULL REFERENCES administrators(username),
+    recorded_at INTEGER NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('demo', 'anthropic')),
+    model TEXT NOT NULL,
+    contract TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    report_id TEXT UNIQUE REFERENCES report_versions(id),
+    input_json TEXT,
+    draft_json TEXT,
+    CHECK (
+        (outcome = 'accepted' AND report_id IS NOT NULL AND input_json IS NOT NULL AND draft_json IS NOT NULL)
+        OR (outcome != 'accepted' AND report_id IS NULL AND input_json IS NULL AND draft_json IS NULL)
+    )
+);
+
+CREATE TRIGGER IF NOT EXISTS freeze_generated_report
+BEFORE UPDATE ON report_generation_runs
+BEGIN
+    SELECT RAISE(ABORT, 'Report generation runs are fixed');
+END;
 
 CREATE TRIGGER IF NOT EXISTS freeze_report_finding
 BEFORE UPDATE OF id, window_id, finding_id, finding_json, privacy_minimum, drafted_by, drafted_at ON report_versions

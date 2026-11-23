@@ -2,6 +2,7 @@ const byId = (id) => document.getElementById(id);
 const form = byId("survey");
 const status = byId("status");
 const error = byId("error");
+const saveStatus = byId("save-status");
 const buttons = { back: byId("back"), next: byId("next"), exit: byId("exit") };
 const stages = [byId("first"), byId("second"), byId("review")];
 let token = location.hash.slice(1);
@@ -10,10 +11,13 @@ let questionnaire;
 let step = 0;
 let pending;
 let inFlight = false;
+let active = true;
+let changed = false;
 
-function element(tag, text) {
+function element(tag, text, className) {
   const node = document.createElement(tag);
   node.textContent = text;
+  if (className) node.className = className;
   return node;
 }
 
@@ -34,7 +38,12 @@ function questionControl(question) {
     return field;
   }
   const group = element("fieldset", "");
-  group.append(element("legend", question.prompt));
+  const instructions = element("p", "Choose None or Not sure on its own.", "priority-count");
+  instructions.id = "priority-help";
+  const count = element("p", `0 of ${question.maximum} selected`, "priority-count");
+  count.setAttribute("role", "status");
+  group.setAttribute("aria-describedby", instructions.id);
+  group.append(element("legend", question.prompt), instructions, count);
   for (const [code, text] of question.options) {
     const label = element("label", "");
     const input = document.createElement("input");
@@ -44,11 +53,17 @@ function questionControl(question) {
     label.append(input, document.createTextNode(text));
     group.append(label);
   }
+  group.addEventListener("change", () => {
+    const selected = [...group.querySelectorAll("input:checked")].map((input) => input.value);
+    count.textContent = priorityError(question, selected) || `${selected.length} of ${question.maximum} selected`;
+  });
   return group;
 }
 
 function showStep() {
   stages.forEach((stage, index) => { stage.hidden = index !== step; });
+  byId("progress").value = step + 1;
+  byId("progress-label").textContent = `Step ${step + 1} of 3`;
   const title = byId("step-title");
   title.textContent = ["Questions 1–8 of 17", "Questions 9–17 of 17", "Review your answers"][step];
   byId("instructions").textContent = step === 2
@@ -57,6 +72,14 @@ function showStep() {
   buttons.next.textContent = ["Continue", "Review answers", "Submit answers"][step];
   error.textContent = "";
   title.focus();
+}
+
+function priorityError(question, selected) {
+  if (selected.length > question.maximum) return `Choose up to ${question.maximum} priorities.`;
+  if (selected.length > 1 && selected.some((code) => question.exclusive.includes(code))) {
+    return "Select None or Not sure on its own.";
+  }
+  return "";
 }
 
 function collectAnswers() {
@@ -68,10 +91,8 @@ function collectAnswers() {
       if (value) answers[question.id] = JSON.parse(value);
     } else {
       const selected = fields.getAll(question.id);
-      if (selected.length > question.maximum) throw new Error("Choose up to three priorities.");
-      if (selected.length > 1 && selected.some((code) => question.exclusive.includes(code))) {
-        throw new Error("Select None or Not sure on its own.");
-      }
+      const message = priorityError(question, selected);
+      if (message) throw new Error(message);
       if (selected.length) answers[question.id] = selected;
     }
   }
@@ -89,22 +110,33 @@ function renderReview(answers) {
     } else if (value !== undefined) {
       label = new Map(questionnaire.rating_options).get(value);
     }
-    stages[2].append(element("dt", question.prompt), element("dd", label));
+    const row = element("div", "");
+    row.className = "review-row";
+    row.append(element("dt", question.prompt), element("dd", label));
+    stages[2].append(row);
   }
 }
 
 function finish(title, message) {
   token = "";
   pending = undefined;
+  changed = false;
   form.reset();
   stages[2].replaceChildren();
   byId("welcome").hidden = true;
   form.hidden = true;
   status.textContent = "";
+  saveStatus.textContent = "";
   byId("result-title").textContent = title;
   byId("result-message").textContent = message;
   byId("finished").hidden = false;
+  byId("finished").classList.toggle("saved", title === "Answers saved");
   byId("result-title").focus();
+}
+
+function showError(message) {
+  error.textContent = message;
+  error.focus();
 }
 
 async function send() {
@@ -122,7 +154,8 @@ async function send() {
   inFlight = true;
   buttons.next.disabled = buttons.exit.disabled = buttons.back.disabled = true;
   error.textContent = "";
-  status.textContent = "Waiting for confirmation…";
+  saveStatus.textContent = "Saving your answers…";
+  buttons.next.textContent = "Saving…";
   try {
     const response = await fetch("/api/responses", {
       method: "POST",
@@ -135,24 +168,27 @@ async function send() {
       signal: AbortSignal.timeout(8000),
     });
     const result = await response.json();
+    if (!active) return;
     if (response.ok) {
       finish("Answers saved", `Thank you. Your receipt is ${result.receipt}.`);
     } else if ([408, 429, 500, 502, 503, 504].includes(response.status)) {
-      error.textContent = result.message;
+      showError(result.message);
     } else if (response.status === 422) {
       pending = undefined;
-      error.textContent = result.field ? `${result.field} — ${result.message}` : result.message;
+      showError(result.field ? `${result.field} — ${result.message} Use Back to review your answers.` : result.message);
     } else {
       finish("Submission unavailable", result.message);
     }
   } catch {
-    error.textContent = "The save could not be confirmed. Retry to check the same submission.";
+    if (active) showError("The save could not be confirmed. Select Retry submission to check the same submission.");
   } finally {
     inFlight = false;
-    status.textContent = "";
-    buttons.next.disabled = buttons.exit.disabled = false;
-    buttons.back.disabled = Boolean(pending);
-    buttons.next.textContent = pending ? "Retry submission" : "Submit answers";
+    if (active) {
+      saveStatus.textContent = "";
+      buttons.next.disabled = buttons.exit.disabled = false;
+      buttons.back.disabled = Boolean(pending);
+      buttons.next.textContent = pending ? "Retry submission" : "Submit answers";
+    }
   }
 }
 
@@ -162,10 +198,17 @@ byId("agree").addEventListener("click", () => {
   showStep();
 });
 
-byId("decline").addEventListener("click", () => finish("Survey closed", "No answers were sent."));
-buttons.exit.addEventListener("click", () => finish("Survey closed", pending
-  ? "You left before the save could be confirmed."
-  : "No answers were sent."));
+async function requestExit() {
+  if (inFlight) return;
+  const message = pending ? "The save has not been confirmed. You can stay and retry the submission."
+    : "Your unsent answers will be discarded.";
+  if ((changed || pending) && !await confirmChange("Leave the survey?", message, "Leave survey")) return;
+  if (!active) return;
+  finish("Survey closed", pending ? "You left before the save could be confirmed." : "No answers were sent.");
+}
+byId("decline").addEventListener("click", requestExit);
+buttons.exit.addEventListener("click", requestExit);
+form.addEventListener("change", () => { changed = true; });
 
 buttons.back.addEventListener("click", () => {
   if (step === 0) {
@@ -190,13 +233,13 @@ form.addEventListener("submit", async (event) => {
       showStep();
     }
   } catch (failure) {
-    error.textContent = failure.message;
+    showError(failure.message);
   }
 });
 
 async function load() {
   if (!token) {
-    status.textContent = "Open the invitation link printed by the demo.";
+    status.textContent = "Open your invitation link to start the questionnaire.";
     return;
   }
   status.textContent = "Opening invitation…";
@@ -206,6 +249,7 @@ async function load() {
       signal: AbortSignal.timeout(8000),
     });
     const result = await response.json();
+    if (!active) return;
     if (!response.ok) {
       status.textContent = result.message;
       return;
@@ -221,10 +265,25 @@ async function load() {
     result.questions.forEach((question, index) => stages[index < 8 ? 0 : 1].append(questionControl(question)));
     byId("welcome").hidden = false;
     status.textContent = "";
+    byId("welcome-title").focus();
   } catch {
-    status.textContent = "The invitation could not be opened. Reopen the original invitation link to try again.";
+    if (active) status.textContent = "The invitation could not be opened. Reopen the original invitation link to try again.";
   }
 }
 
+window.addEventListener("pagehide", () => {
+  active = false;
+  token = "";
+  pending = undefined;
+  changed = false;
+  questionnaire = undefined;
+  form.reset();
+  stages.forEach((stage) => stage.replaceChildren());
+  byId("welcome").hidden = form.hidden = byId("finished").hidden = true;
+  byId("result-message").textContent = "";
+  error.textContent = "";
+  saveStatus.textContent = "";
+  status.textContent = "Reopen the original invitation link to continue.";
+});
 window.addEventListener("hashchange", () => location.reload());
 load();

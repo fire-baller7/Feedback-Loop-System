@@ -4,22 +4,26 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Administrator dashboard | FundED Futures</title>
+  <link rel="stylesheet" href="/base.css">
   <link rel="stylesheet" href="/admin.css">
+  <script src="/ui.js" defer></script>
   <script src="/admin.js" defer></script>
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <header class="topbar">
     <div class="page topbar-inner">
       <p class="brand">FundED <span>Futures</span></p>
       <button id="sign-out" class="secondary" type="button" hidden>Sign out</button>
     </div>
   </header>
-  <main class="page">
+  <main id="main" class="page" tabindex="-1">
     <section class="intro" aria-labelledby="page-title">
       <h1 id="page-title">Administrator dashboard</h1>
       <p id="intro-text">Sign in to view student feedback summaries for your schools.</p>
     </section>
-    <p id="status" role="status"></p>
+    <p id="status" class="notice" role="status" aria-atomic="true"></p>
+    <noscript><p class="notice">Enable JavaScript in your browser, then reload the dashboard.</p></noscript>
 
     <form id="sign-in" class="panel login" action="/api/admin/login" method="post" hidden>
       <h2>Administrator sign-in</h2>
@@ -43,36 +47,45 @@
         </div>
       </section>
 
+      <nav id="report-nav" class="report-nav" aria-label="Report sections" hidden>
+        <a href="#report-overview">Overview</a>
+        <a href="#workflow" hidden>Reports and actions</a>
+        <a href="#priorities" hidden>Priorities</a>
+        <a href="#ratings" hidden>Question ratings</a>
+      </nav>
       <div id="report" hidden>
-        <p id="privacy-note" class="privacy"></p>
-        <dl id="summary" class="summary" hidden>
-          <div class="panel">
-            <dt>Total submissions</dt>
-            <dd id="total-submissions"></dd>
-          </div>
-          <div class="panel">
-            <dt>Submissions with valid answers</dt>
-            <dd>
-              <span id="valid-responses"></span>
-              <p>At least one numeric rating or recorded priority selection.</p>
-            </dd>
-          </div>
-        </dl>
-        <section id="workflow" class="panel report-section" aria-labelledby="workflow-title" hidden>
+        <section id="report-overview" class="report-section" aria-labelledby="overview-title" tabindex="-1">
+          <h2 id="overview-title">Overview</h2>
+          <p id="privacy-note" class="notice"></p>
+          <dl id="summary" class="summary" hidden>
+            <div class="panel">
+              <dt>Total submissions</dt>
+              <dd id="total-submissions"></dd>
+            </div>
+            <div class="panel">
+              <dt>Submissions with valid answers</dt>
+              <dd>
+                <span id="valid-responses"></span>
+                <p>At least one numeric rating or recorded priority selection.</p>
+              </dd>
+            </div>
+          </dl>
+        </section>
+        <section id="workflow" class="panel report-section" aria-labelledby="workflow-title" tabindex="-1" hidden>
           <div class="section-header">
             <h2 id="workflow-title">Report approval and action register</h2>
             <p id="workflow-summary"></p>
           </div>
           <div id="workflow-content"></div>
         </section>
-        <section id="priorities" class="panel report-section" aria-labelledby="priorities-title" hidden>
+        <section id="priorities" class="panel report-section" aria-labelledby="priorities-title" tabindex="-1" hidden>
           <div class="section-header">
             <h2 id="priorities-title">Common improvement priorities</h2>
             <p id="priority-summary"></p>
           </div>
           <ul id="priority-options" class="metric-list priority-options" role="list"></ul>
         </section>
-        <section id="ratings" class="panel ratings" aria-labelledby="ratings-title" hidden>
+        <section id="ratings" class="panel ratings" aria-labelledby="ratings-title" tabindex="-1" hidden>
           <div class="section-header">
             <h2 id="ratings-title">Question ratings</h2>
             <p>Ratings 1–2 are unfavourable, 3 is neutral, and 4–5 are favourable. Shares use numeric ratings only.</p>
@@ -82,5 +95,13 @@
       </div>
     </div>
   </main>
+  <dialog id="confirmation" aria-labelledby="confirmation-title" aria-describedby="confirmation-message">
+    <h2 id="confirmation-title"></h2>
+    <p id="confirmation-message"></p>
+    <form method="dialog" class="actions">
+      <button class="secondary" value="cancel" autofocus>Cancel</button>
+      <button id="confirmation-accept" value="accept">Confirm</button>
+    </form>
+  </dialog>
 </body>
 </html>

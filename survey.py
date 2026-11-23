@@ -18,6 +18,7 @@ SCHOOL_ID = "juniper-ridge-demo"
 WINDOW_ID = "synthetic-pilot"
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 IDEMPOTENCY_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+SCHEMA = ROOT / "schema.sql"
 
 
 class SurveyError(Exception):
@@ -36,8 +37,9 @@ def digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def connect(path):
-    db = sqlite3.connect(path, timeout=5, isolation_level=None)
+def connect(path, *, create=False):
+    uri = Path(path).resolve().as_uri() + ("?mode=rwc" if create else "?mode=rw")
+    db = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     return db
@@ -45,8 +47,8 @@ def connect(path):
 
 def initialize(path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(connect(path)) as db:
-        db.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+    with closing(connect(path, create=True)) as db:
+        db.executescript(SCHEMA.read_text(encoding="utf-8"))
         with db:
             db.execute("BEGIN IMMEDIATE")
             now = int(time.time())
@@ -64,12 +66,42 @@ def initialize(path):
             )
 
 
+def schema_objects(db):
+    return set(db.execute(
+        "SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'trigger', 'index') AND name NOT GLOB 'sqlite_*'"
+    ))
+
+
+def verify_database(path, *, integrity=False):
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(":memory:")) as expected, closing(sqlite3.connect(uri, uri=True)) as db:
+        expected.executescript(SCHEMA.read_text(encoding="utf-8"))
+        db.execute("BEGIN")
+        objects = schema_objects(expected)
+        if not objects <= schema_objects(db):
+            raise ValueError("Database schema is incomplete. Run init with the same --db option.")
+        for kind, name in sorted(objects):
+            if kind == "table":
+                query = "SELECT name FROM pragma_table_info(?)"
+                if not set(expected.execute(query, (name,))) <= set(db.execute(query, (name,))):
+                    raise ValueError("Database columns are incompatible. Check the schema before starting the server.")
+        if integrity:
+            if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise ValueError("Database integrity check failed. Investigate a separate copy before serving.")
+            if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise ValueError("Database has foreign-key violations. Investigate a separate copy before serving.")
+
+
 def window_is_open(context, now):
     return (
         context["active"] == 1
         and context["status"] == "open"
         and context["opens_at"] <= now < context["closes_at"]
     )
+
+
+def period_closed(window):
+    return window["status"] == "closed" or window["closes_at"] <= int(time.time())
 
 
 def issue_invitation(path):

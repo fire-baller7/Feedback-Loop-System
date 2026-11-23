@@ -77,7 +77,8 @@ def seed(path, *, rehearsal=False):
                     "version": VERSION, "assent_version": context["assent_version"],
                     "assent": True, "answers": answers,
                 }
-                survey.store_submission(
+                receipt = survey.store_submission(
                     db, context, opened + index, survey.validate_submission(payload, context),
                     str(uuid.uuid4()), survey.digest(survey.canonical_json(payload)),
                 )
+                db.execute("INSERT INTO synthetic_dashboard_submissions VALUES (?)", (receipt,))
