@@ -31,6 +31,7 @@ async function request(path, options) {
     throw new Error("The dashboard could not connect. Check that the local server is running.");
   }
   if (!response.ok) {
+    if (data.code === "demo_access_required") location.reload();
     const error = new Error(data.message);
     error.status = response.status;
     throw error;

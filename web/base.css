@@ -95,6 +95,12 @@ button:disabled { opacity: .65; cursor: default; }
 .notice.error, .error[role="alert"] { color: var(--error); background: var(--error-bg); border-inline-start-color: var(--error); }
 .notice:empty { padding: 0; border: 0; margin: 0; }
 
+.demo-access { max-width: 30rem; }
+.demo-access-panel { padding: var(--panel-padding); }
+.demo-access-panel label { display: block; margin-bottom: .35rem; font-weight: 650; }
+.demo-access-panel .notice:not(:empty), .demo-access-panel button { margin-top: .9rem; }
+.demo-label { color: var(--muted); font-size: .9rem; font-weight: 650; }
+
 dialog {
   width: min(100% - 2rem, 27rem);
   max-height: calc(100% - 2rem);

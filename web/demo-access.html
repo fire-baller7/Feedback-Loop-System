@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Private demonstration | FundED Futures</title>
+  <link rel="stylesheet" href="/base.css">
+  <script src="/demo-access.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="page topbar-inner"><p class="brand">FundED <span>Futures</span></p></div>
+  </header>
+  <main class="page demo-access">
+    <header class="intro">
+      <h1>Private synthetic demo</h1>
+      <p>Use made-up answers. Real student information is outside this demonstration.</p>
+    </header>
+    <form id="demo-access" class="panel demo-access-panel" method="post" action="/demo-access">
+      <label for="access-password">Demonstration access password</label>
+      <input type="password" name="password" id="access-password" autocomplete="off" maxlength="128" required>
+      <p id="access-status" class="notice" role="status" aria-atomic="true"></p>
+      <button type="submit">Unlock demo</button>
+    </form>
+    <noscript><p class="notice">Enable JavaScript to unlock the demonstration.</p></noscript>
+  </main>
+</body>
+</html>

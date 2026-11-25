@@ -1,10 +1,35 @@
-# FundED Futures local feedback demo
+# FundED Futures Feedback Loop System
 
 The demo seeds Juniper Ridge Demonstration School, one synthetic survey period and one frozen English questionnaire, `2.0-structured-demo`. It uses the proposed wording for Q01–Q17 from sections 12–13 of the Strategy and Pilot Blueprint. Q18 and Q19 are disabled in the questionnaire registry and rejected by the API. Use made-up answers throughout.
+
+The stakeholder version is prepared for a password-gated hosted demonstration. No service has been provisioned. [Present the demo](DEMO_GUIDE.md) · [Administrator guide](ADMIN_GUIDE.md) · [Hosting instructions](#hosted-demo-on-render)
 
 ## Requirements
 
 Use Windows PowerShell, Python 3.11 or later, and a current browser such as Edge or Chrome. Run `py --version` to check the Python installation. Python supplies the HTTP server, SQLite driver and test runner. There is no package install, frontend build, or API key requirement for the local demo. On other platforms with Python 3.11+, use `python3` in place of `py`.
+
+## Final local demonstration on Windows
+
+Use a new database filename for the first run. Keep this dedicated synthetic file separate from your earlier demo databases. The seed command creates the schema and prompts twice for each of two different passwords.
+
+```powershell
+$db = 'demo-data/stakeholder-demo.sqlite3'
+py -m unittest discover -v
+py app.py --db $db seed-demo
+py app.py --db $db check
+py app.py --db $db serve --port 8005 --claude-mode demo
+```
+
+Open [the dashboard](http://127.0.0.1:8005/admin). Sign in as `demo-staff` or `demo-reviewer` with the password you chose. Acacia contains the seeded approved report, verified action, and approved update. Baobab demonstrates privacy suppression, and Juniper Ridge provides a fresh survey trial. Rerunning the seed command preserves the records and keeps the same account passwords unless you enter new ones.
+
+From a second PowerShell window in this folder, issue and open a fresh invitation.
+
+```powershell
+$invite = py app.py --db demo-data/stakeholder-demo.sqlite3 invite-demo --port 8005
+Start-Process $invite
+```
+
+An invitation expires after at most two hours and can create one submission. If the current Juniper Ridge period has closed, `invite-demo` creates a new rehearsal period while preserving the closed period. New survey answers stay separate from Acacia's seeded figures. [Step-by-step presentation](DEMO_GUIDE.md)
 
 ## Test the updated interface on Windows
 
@@ -216,12 +241,40 @@ Run `py -m unittest discover -v` to check the contract, mocked connection and re
 
 On an existing synthetic database, run `init` after updating the code to install any missing schema objects without replacing records. Run `check` to validate the schema, SQLite integrity, and foreign keys. Then restart `serve` with the same database. Startup verifies that the schema is present. For an integrity failure, diagnose a separate copy before bringing the database back into service. `status` gives local operational counts and should stay restricted to the operator terminal.
 
+## Hosted demo on Render
+
+**Recommended setup.** Use a Render paid Python web service on the `0.5c-512mb` plan with one 1 GB persistent disk in Frankfurt. The estimate is **US$7.25 per month** for the service and disk at published rates checked on 24 November 2026. Workspace upgrades, bandwidth overages, and tax can add to that amount. The hosted mode makes no Claude API calls. A free Render web service cannot attach this disk. [Render Python hosting](https://render.com/hosting/python) · [Render pricing](https://render.com/pricing) · [Persistent disks](https://render.com/docs/disks)
+
+The app keeps the same Python handlers, HTML and SQLite. `app.py serve` remains the loopback launcher. The hosted entry point uses the pinned Waitress WSGI server in `requirements-hosted.txt` and the service definition in `render.yaml`. The single service instance writes to an attached disk. Render terminates HTTPS and supplies the trusted origin through `RENDER_EXTERNAL_URL`. The app validates the Host and Origin against its configuration and ignores client-supplied forwarding headers for those decisions. [Waitress server settings](https://docs.pylonsproject.org/projects/waitress/en/stable/arguments.html) · [Render environment variables](https://render.com/docs/environment-variables)
+
+### Deploy only after approval
+
+1. Run the local walkthrough and the full test suite above. Review and commit the changes you want to release, then push that commit to your private repository. The deployment needs the source files and configuration. The local SQLite files stay on your computer.
+2. After the project owner approves the spend and hosting, sign in to an authorised Render account. In the Render dashboard, choose **New → Blueprint**, connect the private Git repository, and select the reviewed branch. Use the root `render.yaml` file.
+3. On the Blueprint preview, verify one paid service, the Frankfurt region, a 1 GB disk mounted at `/var/data`, and the expected cost. **Deploy Blueprint** creates billable infrastructure and an internet-addressable hostname. Use it only after that scope is approved. Leave service auto-deploys off and turn off Blueprint auto-sync if enabled. [Render Blueprint setup](https://render.com/docs/infrastructure-as-code)
+4. Wait for the build and `/healthz` check to succeed. In the service's **Environment** page, retrieve the three generated secrets below and keep them in an approved password manager. Avoid sending the access password alongside an invitation link in a public channel.
+5. Open the service's HTTPS URL followed by `/admin` in a fresh browser profile. Verify that the password gate appears. Unlock it, then sign in as `demo-staff`. Use a second profile for `demo-reviewer`. Confirm Acacia's report and Baobab's withheld results. The health endpoint gives readiness only.
+6. For a student trial, open the running service's **Shell** and run `python hosted_demo.py invite`. Privately open the full printed HTTPS link and supply the demo access password. Generate a new invitation for each trial. The gate preserves the invitation fragment in the browser and sends no invitation in its login request. [Render shell access](https://render.com/docs/ssh)
+7. Rehearse one approval flow and verify state persists after a manual restart. Use a tested SQLite backup before updating the service. Share the link and access password with approved adult presenters or testers only. If access changes, rotate the guest password and the affected accounts through the server configuration, then redeploy. To end the demonstration, suspend the service through the hosting dashboard after securing a backup and confirming billing.
+
+### Hosted server settings
+
+| Setting | Purpose |
+| --- | --- |
+| `FUNDED_DB_PATH` | Absolute path for the dedicated stakeholder SQLite file. The Blueprint sets it to `/var/data/stakeholder-demo.sqlite3`. Startup refuses to adopt an existing unmarked database. |
+| `FUNDED_DEMO_ACCESS_PASSWORD` | A generated secret of 32–128 printable ASCII characters. It unlocks the site and does not grant an administrator role. Rotating it invalidates existing guest access cookies. |
+| `FUNDED_DEMO_STAFF_PASSWORD` | A separate generated password for `demo-staff`, scoped to Acacia, Baobab, and Juniper Ridge. |
+| `FUNDED_DEMO_REVIEWER_PASSWORD` | A separate generated password for `demo-reviewer`, scoped to Acacia. |
+| `RENDER_EXTERNAL_URL` / `FUNDED_PUBLIC_ORIGIN` | Use Render's HTTPS URL by default. Set the override only for an approved HTTPS origin, with no trailing slash or path. Admin sessions are bound to that origin. |
+
+Keep the three credentials in the server environment. The Blueprint generates independent secrets and commits no values. The hosted entry point always uses the offline draft provider and does not read Anthropic credentials. It only opens a dedicated synthetic database, validates demo school scopes, restricts questionnaire entry to single-use invitation links, and labels both interfaces as synthetic. The software cannot tell whether a person typed a real experience into a rating, so do not issue access or invitations to real student cohorts. The hostname is public infrastructure after provisioning. Application routes require the guest gate except for its assets and the minimal readiness response.
+
 ## Production deployment checklist
 
-**Current status.** The application is ready for local synthetic rehearsal. The bundled `http.server` launcher is for loopback use. Complete the hosting and operational work below before putting the application on a network. [Python HTTP server documentation](https://docs.python.org/3/library/http.server.html)
+**Current status.** The application is ready for a local synthetic rehearsal, with separate configuration prepared for an approved hosted demo. The bundled `http.server` launcher is for loopback use. The steps below remain relevant before running a real-data service. [Python HTTP server documentation](https://docs.python.org/3/library/http.server.html)
 
 1. **Runtime and hosting.** Choose a supported Python runtime and a production HTTP serving layer for the existing application logic. Use a dedicated, least-privilege service account and a private, persistent data directory. Keep the backend reachable only by the trusted ingress. Rehearse startup, restart, controlled shutdown and upgrades with synthetic data. Keep the database and backup paths outside any static web directory.
-2. **HTTPS and the public origin.** Terminate TLS at trusted ingress, automate certificate renewal, and test HTTP-to-HTTPS redirects before enabling HSTS. Add explicit configuration for the trusted external HTTPS origin and public invitation URLs. The current launcher expects a loopback Host and Origin. Verify that the production configuration preserves exact origin validation, CSRF defence, secure and HTTP-only cookies, no-store responses, and opaque invitations. Restrict trusted proxy headers to the actual ingress. Exercise the flow in a browser through the final HTTPS URL.
+2. **HTTPS and the public origin.** Terminate TLS at trusted ingress, automate certificate renewal, and test HTTP-to-HTTPS redirects before enabling HSTS. The hosted demo supports a configured external HTTPS origin and public invitation URLs. Verify that a production configuration preserves exact origin validation, CSRF defence, secure and HTTP-only cookies, no-store responses, and opaque invitations. Restrict trusted proxy headers to the actual ingress. Exercise the flow in a browser through the final HTTPS URL.
 3. **Configuration and secrets.** Separate credentials, database files and logs by environment. Set the privacy threshold deliberately and record it with the release. Provision named staff and reviewer accounts with the minimum school grants. Plan MFA and account recovery for production access. Inject API credentials from a server-side secret store, keep Claude off during staging by default, and test rotation or revocation without exposing keys in Git, logs or browser code.
 4. **Database and backups.** If using SQLite, keep one writable database on supported persistent local storage and test contention under expected load. Set backup frequency, retention, encryption and access controls with an accountable owner. Use the SQLite backup API or another consistent snapshot method. Run `check` against the restored copy and validate that staff access, reports, and invitation redemptions are intact. [Python SQLite backup API](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup)
 5. **Monitoring.** Assign an incident owner and configure alerts for uptime, repeated errors, sign-in throttling, database lock or disk issues, failed backups, and certificate expiry. Log operational events with minimal metadata and restricted access. Exclude passwords, invitation tokens, request bodies, responses and Claude payloads. Test that an alert reaches its owner.

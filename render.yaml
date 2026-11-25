@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: funded-futures-demo
+    runtime: python
+    region: frankfurt
+    plan: 0.5c-512mb
+    numInstances: 1
+    autoDeployTrigger: 'off'
+    buildCommand: python -m pip install -r requirements-hosted.txt && python -m unittest discover -v
+    startCommand: python hosted_demo.py serve
+    healthCheckPath: /healthz
+    disk:
+      name: synthetic-demo-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: '3.14.10'
+      - key: FUNDED_DB_PATH
+        value: /var/data/stakeholder-demo.sqlite3
+      - key: FUNDED_DEMO_ACCESS_PASSWORD
+        generateValue: true
+      - key: FUNDED_DEMO_STAFF_PASSWORD
+        generateValue: true
+      - key: FUNDED_DEMO_REVIEWER_PASSWORD
+        generateValue: true

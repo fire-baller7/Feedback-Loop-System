@@ -97,6 +97,10 @@ CREATE TABLE IF NOT EXISTS synthetic_dashboard_submissions (
     submission_id TEXT PRIMARY KEY REFERENCES submissions(id)
 );
 
+CREATE TABLE IF NOT EXISTS stakeholder_demo (
+    id INTEGER PRIMARY KEY CHECK (id = 1)
+);
+
 CREATE TABLE IF NOT EXISTS administrator_reviewers (
     username TEXT NOT NULL,
     school_id TEXT NOT NULL,

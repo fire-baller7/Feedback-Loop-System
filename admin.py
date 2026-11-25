@@ -71,14 +71,14 @@ def configure_account(path, username, password, schools, *, role="staff"):
         db.execute("DELETE FROM administrator_sessions WHERE username = ?", (username,))
 
 
-def browser_credential(token, port):
+def browser_credential(token, scope):
     if not survey.TOKEN_PATTERN.fullmatch(token):
         return ""
-    scoped = hashlib.sha256(f"{port}:{token}".encode("ascii")).digest()
+    scoped = hashlib.sha256(f"{scope}:{token}".encode("ascii")).digest()
     return base64.urlsafe_b64encode(scoped).decode("ascii").rstrip("=")
 
 
-def login(path, payload, previous_token, *, port=None):
+def login(path, payload, previous_token, *, scope=None):
     failure = survey.SurveyError(401, "invalid_credentials", "The username or password is incorrect.")
     if not isinstance(payload, dict) or set(payload) != {"username", "password"}:
         raise failure
@@ -99,7 +99,7 @@ def login(path, payload, previous_token, *, port=None):
         if not hmac.compare_digest(candidate, expected) or account is None:
             raise failure
         token = secrets.token_urlsafe(32)
-        credential = token if port is None else browser_credential(token, port)
+        credential = token if scope is None else browser_credential(token, scope)
         with db:
             db.execute("BEGIN IMMEDIATE")
             now = int(time.time())

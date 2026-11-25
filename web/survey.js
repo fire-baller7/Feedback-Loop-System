@@ -251,7 +251,9 @@ async function load() {
     const result = await response.json();
     if (!active) return;
     if (!response.ok) {
-      status.textContent = result.message;
+      status.textContent = result.code === "demo_access_required"
+        ? "Demo access has expired. Reopen the invitation link and unlock the demo."
+        : result.message;
       return;
     }
     questionnaire = result;

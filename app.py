@@ -14,6 +14,7 @@ from urllib.parse import parse_qs
 import admin
 import claude_draft
 import dashboard_demo
+import rehearsal
 import survey
 import workflow
 
@@ -47,41 +48,45 @@ def invalid_json_constant(_value):
     raise ValueError("Invalid JSON constant")
 
 
-class SurveyHandler(BaseHTTPRequestHandler):
-    server_version = "FundED"
-    sys_version = ""
+def content_headers(body, content_type):
+    return [
+        ("Content-Type", content_type),
+        ("Content-Length", str(len(body))),
+        ("Cache-Control", "no-store"),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
+        ("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+         "form-action 'self'; object-src 'none'"),
+    ]
 
-    def setup(self):
-        self.request.settimeout(10)
-        super().setup()
 
-    def log_message(self, _format, *args):
-        # Keep invitation credentials and survey data out of HTTP logs.
-        pass
+def session_cookie(name, value, path, max_age):
+    return f"{name}={value}; Path={path}; Max-Age={max_age}; HttpOnly; SameSite=Strict; Secure"
 
-    def send_content(self, status, body, content_type, headers=()):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
-                         "form-action 'self'; object-src 'none'")
-        for name, value in headers:
-            self.send_header(name, value)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+
+class ApplicationRoutes:
+    @property
+    def session_scope(self):
+        return self.server.server_port
+
+    @property
+    def admin_cookie(self):
+        return f"{admin.COOKIE_NAME}_{self.server.server_port}", "/api/admin"
+
+    @property
+    def allowed_hosts(self):
+        port = self.server.server_port
+        return {HOST, f"{HOST}:80"} if port == 80 else {f"{HOST}:{port}"}
+
+    def expected_origin(self, host):
+        return f"http://{host}"
 
     def send_json(self, status, data, headers=()):
         self.send_content(status, json.dumps(data).encode("utf-8"), "application/json; charset=utf-8", headers)
 
-    def send_error(self, code, message=None, explain=None):
-        # BaseHTTPServer errors can contain request details. Use only known status text.
-        self.send_json(code, {"code": "http_error", "message": self.responses.get(code, ("Request failed",))[0]})
+    def send_static(self, filename, content_type):
+        self.send_content(200, (survey.ROOT / "web" / filename).read_bytes(), content_type)
 
     def token(self):
         auth = self.headers.get("Authorization", "")
@@ -107,11 +112,10 @@ class SurveyHandler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError) as error:
             raise survey.SurveyError(400, "invalid_json", "Send valid JSON with each field listed once.") from error
 
-    def admin_token(self):
+    def cookie_value(self, name):
         headers = self.headers.get_all("Cookie", [])
         if len(headers) != 1:
             return ""
-        name = f"{admin.COOKIE_NAME}_{self.server.server_port}"
         pairs = [pair for pair in headers[0].split(";") if pair.partition("=")[0].strip() == name]
         if len(pairs) != 1:
             return ""
@@ -121,28 +125,31 @@ class SurveyHandler(BaseHTTPRequestHandler):
         except CookieError:
             return ""
         entry = cookie.get(name)
-        return admin.browser_credential(entry.value, self.server.server_port) if entry else ""
+        return entry.value if entry else ""
 
-    def admin_dispatch(self, method, host):
-        path, _, query = self.path.partition("?")
-        db_path = self.server.db_path
-        token = self.admin_token()
+    def check_origin(self, method, host):
         origin = self.headers.get_all("Origin", [])
         fetch_site = self.headers.get_all("Sec-Fetch-Site", [])
-        if ((origin or method == "POST") and origin != [f"http://{host}"]) or (
+        if ((origin or method == "POST") and origin != [self.expected_origin(host)]) or (
             fetch_site and fetch_site != ["same-origin"]
         ):
-            raise survey.SurveyError(403, "invalid_origin", "Use the dashboard at this local address.")
+            raise survey.SurveyError(403, "invalid_origin", "Open the demo at its configured address.")
+
+    def admin_dispatch(self, method, host):
+        self.check_origin(method, host)
+        path, _, query = self.path.partition("?")
+        db_path = self.server.db_path
+        cookie_name, cookie_path = self.admin_cookie
+        token = admin.browser_credential(self.cookie_value(cookie_name), self.session_scope)
         if method == "POST" and path in ("/api/admin/login", "/api/admin/logout"):
             if path.endswith("/login"):
                 self.server.login_limiter.check()
-                token = admin.login(db_path, self.request_json(), token, port=self.server.server_port)
+                token = admin.login(db_path, self.request_json(), token, scope=self.session_scope)
                 max_age = admin.SESSION_SECONDS
             else:
                 admin.logout(db_path, token)
                 token, max_age = "", 0
-            name = f"{admin.COOKIE_NAME}_{self.server.server_port}"
-            cookie = f"{name}={token}; Path=/api/admin; Max-Age={max_age}; HttpOnly; SameSite=Strict; Secure"
+            cookie = session_cookie(cookie_name, token, cookie_path, max_age)
             return self.send_json(200, {}, (("Set-Cookie", cookie),))
         if method == "GET" and path == "/api/admin/schools":
             return self.send_json(200, admin.list_schools(db_path, token))
@@ -164,18 +171,16 @@ class SurveyHandler(BaseHTTPRequestHandler):
         self.send_json(404, {"code": "not_found", "message": "This route is unavailable."})
 
     def dispatch(self, method):
-        port = self.server.server_port
-        valid_hosts = {f"{HOST}:{port}"}
-        if port == 80:
-            valid_hosts.add(HOST)
         hosts = self.headers.get_all("Host", [])
-        if len(hosts) != 1 or hosts[0] not in valid_hosts:
-            raise survey.SurveyError(400, "invalid_host", "Use the printed 127.0.0.1 demo address.")
+        if len(hosts) != 1 or hosts[0] not in self.allowed_hosts:
+            raise survey.SurveyError(400, "invalid_host", "Use the configured demo address.")
+        self.route(method, hosts[0])
+
+    def route(self, method, host):
         if method == "GET" and self.path in STATIC:
-            filename, content_type = STATIC[self.path]
-            return self.send_content(200, (survey.ROOT / "web" / filename).read_bytes(), content_type)
+            return self.send_static(*STATIC[self.path])
         if self.path.startswith("/api/admin/"):
-            return self.admin_dispatch(method, hosts[0])
+            return self.admin_dispatch(method, host)
         if method == "GET" and self.path == "/api/survey":
             return self.send_json(200, survey.public_survey(self.server.db_path, self.token()))
         if method == "POST" and self.path == "/api/responses":
@@ -207,6 +212,34 @@ class SurveyHandler(BaseHTTPRequestHandler):
             return
         except Exception:
             self.send_json(500, {"code": "internal_error", "message": "The server could not complete this request."})
+
+    def finish_oversized_request(self):
+        pass
+
+
+class SurveyHandler(ApplicationRoutes, BaseHTTPRequestHandler):
+    server_version = "FundED"
+    sys_version = ""
+
+    def setup(self):
+        self.request.settimeout(10)
+        super().setup()
+
+    def log_message(self, _format, *args):
+        # Keep invitation credentials and survey data out of HTTP logs.
+        pass
+
+    def send_content(self, status, body, content_type, headers=()):
+        self.send_response(status)
+        for name, value in (*content_headers(body, content_type), *headers):
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_error(self, code, message=None, explain=None):
+        # BaseHTTPServer errors can contain request details. Use only known status text.
+        self.send_json(code, {"code": "http_error", "message": self.responses.get(code, ("Request failed",))[0]})
 
     def finish_oversized_request(self):
         # A TCP reset can discard the 413 on Windows when request bytes remain unread.
@@ -244,6 +277,20 @@ class SurveyServer(ThreadingHTTPServer):
         pass
 
 
+def prompt_password(label="Administrator password"):
+    if not sys.stdin.isatty():
+        raise ValueError("Run this command from an interactive terminal to enter a password.")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            password = getpass.getpass(f"{label} (15–128 characters): ")
+            if password != getpass.getpass("Repeat password: "):
+                raise ValueError("Passwords did not match.")
+    except getpass.GetPassWarning:
+        raise ValueError("This terminal cannot hide password input. Use an interactive terminal.") from None
+    return password
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run the local synthetic student feedback demo.")
     parser.add_argument("--db", type=Path, default=survey.DEFAULT_DB, help="SQLite database path")
@@ -253,11 +300,16 @@ def main():
     commands.add_parser("status", help="Print record counts from the local database")
     seed = commands.add_parser("seed-dashboard", help="Add two synthetic schools and dashboard results")
     seed.add_argument("--rehearsal", action="store_true", help="Seed exactly 2,000 accepted submissions in a separate database")
+    commands.add_parser("seed-demo", help="Create or refresh a dedicated stakeholder demo database and its two accounts")
     account = commands.add_parser("admin-user", help="Create or update an administrator's password and school access")
     account.add_argument("username")
     account.add_argument("--school", action="append", required=True, help="School ID, repeat to grant more than one")
     account.add_argument("--role", choices=("staff", "reviewer"), default="staff", help="Role for the listed schools")
-    for name, description in (("invite", "Issue one single-use invitation"), ("serve", "Start the loopback HTTP server")):
+    for name, description in (
+        ("invite", "Issue one single-use invitation"),
+        ("invite-demo", "Issue a fresh invite for a dedicated stakeholder demo"),
+        ("serve", "Start the loopback HTTP server"),
+    ):
         command = commands.add_parser(name, help=description)
         command.add_argument("--port", type=int, metavar="PORT", default=PORT)
         if name == "serve":
@@ -275,13 +327,16 @@ def main():
         if args.command == "init":
             survey.initialize(args.db)
             print(f"Demo database ready at {args.db.resolve()}")
+        elif args.command == "seed-demo":
+            rehearsal.prepare(args.db, prompt_password("Demo staff password"), prompt_password("Demo reviewer password"))
+            print("Synthetic stakeholder demo ready. The accounts are demo-staff and demo-reviewer.")
         elif not args.db.is_file():
             parser.exit(1, "Database unavailable. Run init with the same --db option first.\n")
         elif args.command == "check":
             survey.verify_database(args.db, integrity=True)
             print("Database schema, integrity and foreign keys passed.")
-        elif args.command == "invite":
-            token = survey.issue_invitation(args.db)
+        elif args.command in ("invite", "invite-demo"):
+            token = rehearsal.invite(args.db) if args.command == "invite-demo" else survey.issue_invitation(args.db)
             print(f"http://{HOST}:{args.port}/#{token}")
         elif args.command == "status":
             print(json.dumps(survey.counts(args.db), indent=2))
@@ -289,16 +344,7 @@ def main():
             dashboard_demo.seed(args.db, rehearsal=args.rehearsal)
             print("Synthetic dashboard data ready for acacia-demo and baobab-demo.")
         elif args.command == "admin-user":
-            if not sys.stdin.isatty():
-                raise ValueError("Run admin-user from an interactive terminal to enter a password.")
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", getpass.GetPassWarning)
-                    password = getpass.getpass("Administrator password (15–128 characters): ")
-                    if password != getpass.getpass("Repeat password: "):
-                        raise ValueError("Passwords did not match.")
-            except getpass.GetPassWarning:
-                raise ValueError("This terminal cannot hide password input. Use an interactive PowerShell terminal.") from None
+            password = prompt_password()
             admin.configure_account(args.db, args.username, password, args.school, role=args.role)
             print(f"Administrator {args.username} assigned as {args.role} for {', '.join(sorted(set(args.school)))}.")
         else:

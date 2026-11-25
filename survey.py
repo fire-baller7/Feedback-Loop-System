@@ -45,12 +45,14 @@ def connect(path, *, create=False):
     return db
 
 
-def initialize(path):
+def initialize(path, *, stakeholder_demo=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path, create=True)) as db:
         db.executescript(SCHEMA.read_text(encoding="utf-8"))
         with db:
             db.execute("BEGIN IMMEDIATE")
+            if stakeholder_demo:
+                db.execute("INSERT INTO stakeholder_demo VALUES (1)")
             now = int(time.time())
             db.execute(
                 "INSERT OR IGNORE INTO schools VALUES (?, ?, 1)",
@@ -107,20 +109,23 @@ def period_closed(window):
 def issue_invitation(path):
     with closing(connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        context = db.execute(
-            """SELECT w.*, s.active FROM survey_windows w
-               JOIN schools s ON s.id = w.school_id WHERE w.id = ?""",
-            (WINDOW_ID,),
-        ).fetchone()
-        now = int(time.time())
-        if context is None or not window_is_open(context, now):
-            raise SurveyError(410, "window_closed", "The demo survey period is closed.")
-        token = secrets.token_urlsafe(32)
-        db.execute(
-            "INSERT INTO invitations VALUES (?, ?, ?)",
-            (digest(token), WINDOW_ID, min(now + 7200, context["closes_at"])),
-        )
-        return token
+        return issue_in_window(db, WINDOW_ID, int(time.time()))
+
+
+def issue_in_window(db, window_id, now):
+    context = db.execute(
+        """SELECT w.*, s.active FROM survey_windows w
+           JOIN schools s ON s.id = w.school_id WHERE w.id = ?""",
+        (window_id,),
+    ).fetchone()
+    if context is None or not window_is_open(context, now):
+        raise SurveyError(410, "window_closed", "The demo survey period is closed.")
+    token = secrets.token_urlsafe(32)
+    db.execute(
+        "INSERT INTO invitations VALUES (?, ?, ?)",
+        (digest(token), window_id, min(now + 7200, context["closes_at"])),
+    )
+    return token
 
 
 def invitation_error():
