@@ -32,6 +32,7 @@ class Settings:
     db_path: Path
     origin: str
     access_password: str = field(repr=False)
+    claude_settings: claude_draft.Settings = field(default_factory=claude_draft.Settings, repr=False)
 
     def __post_init__(self):
         origin = urlsplit(self.origin)
@@ -50,7 +51,13 @@ class Settings:
         if os.environ.get("RENDER") == "true" and (path.parent != Path("/var/data") or not path.parent.is_dir()):
             raise ValueError("Attach the persistent disk at /var/data and place the demo database there.")
         origin = os.environ.get("FUNDED_PUBLIC_ORIGIN") or os.environ.get("RENDER_EXTERNAL_URL", "")
-        return cls(path, origin, os.environ.get("FUNDED_DEMO_ACCESS_PASSWORD", ""))
+        mode = os.environ.get("FUNDED_CLAUDE_MODE", "demo")
+        if mode not in ("demo", "anthropic"):
+            raise ValueError("Set FUNDED_CLAUDE_MODE to demo or anthropic.")
+        provider = claude_draft.Settings.from_environment(mode)
+        if mode == "anthropic" and not (provider.api_key and provider.model):
+            raise ValueError("Set ANTHROPIC_API_KEY and a Claude model, or use FUNDED_CLAUDE_MODE=demo.")
+        return cls(path, origin, os.environ.get("FUNDED_DEMO_ACCESS_PASSWORD", ""), provider)
 
 
 class HostedDemo:
@@ -65,8 +72,7 @@ class HostedDemo:
         self.guest_limiter = admin.LoginLimiter()
         self.login_limiter = admin.LoginLimiter()
         self.privacy_minimum = admin.DEFAULT_PRIVACY_MINIMUM
-        # Hosted rehearsal always stays offline and ignores provider credentials.
-        self.claude_settings = claude_draft.Settings()
+        self.claude_settings = settings.claude_settings
 
     def sign_ticket(self, payload):
         return hmac.digest(self.password_digest, f"funded-demo:{self.public_origin}:{payload}".encode("ascii"),

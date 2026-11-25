@@ -13,6 +13,7 @@ from wsgiref.util import setup_testing_defaults
 from wsgiref.validate import validator
 
 import admin
+import claude_draft
 import hosted_demo
 import rehearsal
 import survey
@@ -101,8 +102,60 @@ class HostedRehearsalTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/admin/schools", cookies=staff[1:])[1]["code"], "demo_access_required")
         self.assertEqual(self.request("GET", "/api/admin/schools", cookies=staff,
                                       put_headers={"HTTP_SEC_FETCH_SITE": "same-site"})[0], 403)
-        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "synthetic-test-config"}):
-            self.assertEqual(hosted_demo.HostedDemo(self.settings).claude_settings.mode, "demo")
+
+    def test_hosted_claude_requires_explicit_server_opt_in(self):
+        env = {"FUNDED_DB_PATH": str(self.path), "RENDER_EXTERNAL_URL": ORIGIN,
+               "FUNDED_DEMO_ACCESS_PASSWORD": self.guest}
+        provider_key = secrets.token_urlsafe(32)
+        with patch.dict("os.environ", {**env, "ANTHROPIC_API_KEY": provider_key}, clear=True):
+            settings = hosted_demo.Settings.from_environment()
+            self.assertEqual(settings.claude_settings.mode, "demo")
+            self.assertEqual(settings.claude_settings.api_key, "")
+        with patch.dict("os.environ", {**env, "FUNDED_CLAUDE_MODE": "anthropic"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "ANTHROPIC_API_KEY"):
+                hosted_demo.Settings.from_environment()
+        with patch.dict("os.environ", {**env, "FUNDED_CLAUDE_MODE": "typo"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "FUNDED_CLAUDE_MODE"):
+                hosted_demo.Settings.from_environment()
+        with patch.dict("os.environ", {**env, "FUNDED_CLAUDE_MODE": "anthropic",
+                                       "ANTHROPIC_API_KEY": provider_key}, clear=True):
+            settings = hosted_demo.Settings.from_environment()
+        self.assertNotIn(provider_key, repr(settings))
+        self.application = validator(hosted_demo.HostedDemo(settings))
+        guest = self.unlock()
+        staff = self.login(guest, rehearsal.STAFF, self.staff)
+        reviewer = self.login(guest, rehearsal.REVIEWER, self.reviewer)
+        acacia = f"/api/admin/workflow?school={rehearsal.ACACIA}&period={rehearsal.PERIOD}"
+        small = f"/api/admin/workflow?school={rehearsal.BAOBAB}&period={rehearsal.BAOBAB}-pilot"
+        interactive = f"/api/admin/workflow?school={survey.SCHOOL_ID}&period={survey.WINDOW_ID}"
+        payload = {"operation": "draft_claude", "finding_id": "Q01"}
+
+        with patch("claude_draft.anthropic_response") as provider:
+            self.assertEqual(self.request("POST", acacia, cookies=reviewer, payload=payload)[0], 403)
+            self.assertEqual(self.request("POST", small, cookies=staff, payload=payload)[0], 404)
+            self.assertEqual(self.request("POST", interactive, cookies=staff, payload=payload)[0], 403)
+            provider.assert_not_called()
+            provider.side_effect = lambda _, package, __: claude_draft.demo_response(package)
+            status, draft, _ = self.request("POST", acacia, cookies=staff, payload=payload)
+            provider.assert_called_once()
+
+        self.assertEqual(status, 200)
+        provider_settings, package, _ = provider.call_args.args
+        self.assertEqual(provider_settings.api_key, provider_key)
+        self.assertEqual(set(package), {"analysis_id", "questionnaire_version", "evidence", "limitations",
+                                        "owner_roles", "horizons"})
+        self.assertEqual({entry["question_code"] for entry in package["evidence"]}, {"Q01"})
+        for entry in package["evidence"]:
+            self.assertEqual(set(entry), {"id", "question_code", "period", "question", "category", "numerator",
+                                          "denominator", "display_value"})
+            self.assertTrue(entry["numerator"] == 0 or entry["numerator"] >= admin.DEFAULT_PRIVACY_MINIMUM)
+        self.assertNotIn("Acacia", json.dumps(package))
+        page = self.request("GET", acacia, cookies=staff)[1]
+        self.assertEqual(page["claude_mode"], "anthropic")
+        record = next(report for report in page["reports"] if report["id"] == draft["id"])
+        self.assertEqual(record["generated"]["mode"], "anthropic")
+        self.assertIsNone(record["approved_by"])
+        self.assertNotIn(provider_key, json.dumps(page))
 
     def test_seed_restarts_and_do_not_open_unmarked_or_other_school_database(self):
         before = survey.counts(self.path)

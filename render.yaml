@@ -18,6 +18,8 @@ services:
         value: '3.14.10'
       - key: FUNDED_DB_PATH
         value: /var/data/stakeholder-demo.sqlite3
+      - key: FUNDED_CLAUDE_MODE
+        value: demo
       - key: FUNDED_DEMO_ACCESS_PASSWORD
         generateValue: true
       - key: FUNDED_DEMO_STAFF_PASSWORD
